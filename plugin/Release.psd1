@@ -1,7 +1,7 @@
 ﻿@{
 
- Version = '1.1.9'
- RuntimeRevision = 'pcb3'
+ Version = '0.1.0'
+ RuntimeRevision = 'pcb5'
 
  Architecture = 'x64'
 

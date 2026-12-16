@@ -31,6 +31,6 @@ fn source_strokes_write_ad_small_medium_large_instead_of_zero(){
   let mut source=source();for shape in [format!("R~10~-4~~~20~8~#880000~{width}~0~none~rect~0"),format!("PL~0 0 10 0~#880000~{width}~0~none~line~0"),format!("A~M10,0 A10,10 0 0 1 0,10~~#880000~{width}~0~none~arc~0"),format!("C~0~0~4~#880000~{width}~0~none~circle~0"),format!("E~0~0~4~3~#880000~{width}~0~none~ellipse~0")]{parse_symbol_shape(&shape,&mut source);}
   let rows=records(&library(&source));let mut checked=0;
   for(flag,bytes) in rows {if flag!=0{continue;}let text=String::from_utf8(bytes).unwrap();if [6,8,12,14].contains(&field(&text,"RECORD")){assert_eq!(field(&text,"LINEWIDTH"),width,"native AD width enum includes Zero=0: {text}");checked+=1;}}
-  assert_eq!(checked,5);
+  assert_eq!(checked,6); // local.58 上层边框折线同宽多一条 RECORD=6（原矩形+折线+弧+圆+椭圆=5）
  }
 }

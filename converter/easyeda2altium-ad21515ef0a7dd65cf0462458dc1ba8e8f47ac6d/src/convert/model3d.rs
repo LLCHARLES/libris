@@ -198,18 +198,225 @@ fn step_bounds_3d(
     Some([min, max])
 }
 
+/// Embed a downloaded STEP model. The caller has already normalized the
+/// STEP text, stripped the EasyEDA logo, and run the XY outline alignment
+/// (`align_xy_to_projection`); this applies the upstream Z alignment and
+/// then bakes a negative standoff into the geometry (see below).
 pub fn attach_3d_model(
     library: &mut Library,
-    ee_model: &Ee3dModel,
+    ee_model: &mut Ee3dModel,
     raw_step: Vec<u8>,
 ) -> Result<()> {
-    let raw_step=normalize_step(&raw_step)?;
+    let raw_step = normalize_step(&raw_step)?;
     validate_step(&raw_step)?;
-    if library.models.iter().any(|m| m.id == ee_model.uuid) {
-        return Ok(());
+    // Upstream Z alignment: shift translation_z so the rotated model's
+    // lowest point sits at the elevation authored in EasyEDA.
+    if align_z_to_surface(ee_model, &raw_step) {
+        eprintln!(
+            "  model3d-alignment: Z ({:.4}) mm from rotated STEP minZ",
+            ee_model.translation_z_mm
+        );
     }
-    library.models.push(make_model_entry(ee_model, raw_step));
+    let raw_step = bake_negative_standoff(ee_model, raw_step);
+    // Record the container prism AD expects around a generic model:
+    // STANDOFFHEIGHT is the underside elevation and OVERALLHEIGHT the top
+    // elevation, both measured from the board surface. They were never
+    // written before (both 0), so the body was a zero-height prism: the
+    // STEP rendered in 3D, but AD drew no 2D outline on the body's
+    // mechanical layer and the body could not be selected there. Editing
+    // Standoff Height in AD resized the container to enclose the model,
+    // which is why the outline then appeared and stayed after editing the
+    // standoff back to 0. Compute the elevations from the final (possibly
+    // baked) geometry plus the final DZ so the written prism already
+    // encloses the model exactly as AD would size it.
+    if let Some((standoff, overall)) = body_elevations_mm(
+        &raw_step,
+        ee_model.rotation_x_deg,
+        ee_model.rotation_y_deg,
+        ee_model.rotation_z_deg,
+        ee_model.translation_z_mm,
+    ) {
+        ee_model.body_standoff_mm = Some(standoff);
+        ee_model.body_overall_mm = Some(overall);
+    }
+    // A model already embedded for an earlier footprint is not pushed
+    // again, but this footprint's body still needs the alignment and
+    // elevations computed above.
+    if !library.models.iter().any(|m| m.id == ee_model.uuid) {
+        library.models.push(make_model_entry(ee_model, raw_step));
+    }
     Ok(())
+}
+
+/// Underside/top elevations (mm above the board surface) of a STEP model
+/// placed with the given rotations and `DZ` translation: the rotated
+/// geometry bounds shifted by `dz_mm`. `None` when the STEP bounds cannot
+/// be determined (assembly, non-mm units, no vertices; see
+/// `step_bounds_3d`) or the model has no positive height.
+pub(crate) fn body_elevations_mm(
+    step: &[u8],
+    rotation_x_deg: f64,
+    rotation_y_deg: f64,
+    rotation_z_deg: f64,
+    dz_mm: f64,
+) -> Option<(f64, f64)> {
+    let bounds = step_bounds_3d(step, rotation_x_deg, rotation_y_deg, rotation_z_deg)?;
+    let standoff = dz_mm + bounds[0][2];
+    let overall = dz_mm + bounds[1][2];
+    (standoff.is_finite() && overall.is_finite() && overall > standoff)
+        .then_some((standoff, overall))
+}
+
+/// Bake a negative standoff into the STEP geometry and zero the Z
+/// translation. Altium does not draw a body whose standoff height is
+/// negative in 2D (it renders in 3D but cannot be seen or selected on its
+/// mechanical layer), so the offset is moved into the geometry instead:
+/// geometry + translation, i.e. the final 3D position, is unchanged. A
+/// positive standoff is a deliberate float and stays in the translation.
+/// Models rotated about X/Y are left alone: their local Z is not the board
+/// direction, so shifting geometry Z would move the body sideways.
+fn bake_negative_standoff(model: &mut Ee3dModel, step: Vec<u8>) -> Vec<u8> {
+    if model.translation_z_mm >= 0.0
+        || model.rotation_x_deg.rem_euclid(360.0) != 0.0
+        || model.rotation_y_deg.rem_euclid(360.0) != 0.0
+    {
+        return step;
+    }
+    let Some(baked) = shift_step_z(&step, model.translation_z_mm) else {
+        return step;
+    };
+    if validate_step(&baked).is_err() {
+        eprintln!("  model3d-standoff: bake failed validation; keeping translation");
+        return step;
+    }
+    eprintln!(
+        "  model3d-standoff: baked negative standoff {:.4} mm into geometry, translation Z zeroed",
+        model.translation_z_mm
+    );
+    model.translation_z_mm = 0.0;
+    baked
+}
+
+/// Shift every 3D `CARTESIAN_POINT` in a STEP file by `dz` along Z,
+/// rewriting only the Z coordinate literals. Returns `None` when the file
+/// carries no 3D cartesian points or is not valid UTF-8 text.
+fn shift_step_z(step: &[u8], dz: f64) -> Option<Vec<u8>> {
+    if dz == 0.0 || !dz.is_finite() {
+        return None;
+    }
+    let text = std::str::from_utf8(step).ok()?;
+    let bytes = text.as_bytes();
+    // Collect (span, new value) for each Z literal, skipping quoted strings
+    // and /* */ comments so entity names inside them are never rewritten.
+    let mut edits: Vec<(std::ops::Range<usize>, f64)> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\'' => {
+                at += 1;
+                while at < bytes.len() {
+                    if bytes[at] == b'\'' {
+                        if bytes.get(at + 1) == Some(&b'\'') {
+                            at += 2;
+                        } else {
+                            at += 1;
+                            break;
+                        }
+                    } else {
+                        at += 1;
+                    }
+                }
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                let end = text[at + 2..].find("*/")? + at + 2;
+                at = end + 2;
+            }
+            _ if text[at..].starts_with("CARTESIAN_POINT")
+                && !bytes.get(at.wrapping_sub(1)).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') =>
+            {
+                let after = at + "CARTESIAN_POINT".len();
+                if let Some((span, z)) = cartesian_point_z(text, after) {
+                    edits.push((span, z + dz));
+                }
+                at = after;
+            }
+            _ => at += 1,
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (span, value) in edits {
+        out.push_str(&text[cursor..span.start]);
+        out.push_str(&format_step_real(value));
+        cursor = span.end;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out.into_bytes())
+}
+
+/// Locate the Z literal of the `CARTESIAN_POINT` whose name ends at `after`:
+/// the third coordinate of its coordinate list. Two-coordinate (parameter
+/// space) points return `None`.
+fn cartesian_point_z(text: &str, after: usize) -> Option<(std::ops::Range<usize>, f64)> {
+    let bytes = text.as_bytes();
+    // The coordinate list is the last parenthesised group before the
+    // terminating ';', e.g. CARTESIAN_POINT ( 'NONE', ( x, y, z ) ).
+    let mut at = after;
+    let mut depth = 0usize;
+    let mut list_open = None;
+    let mut quoted = false;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\'' => quoted = !quoted,
+            b'(' if !quoted => {
+                depth += 1;
+                if depth == 2 {
+                    list_open = Some(at);
+                }
+            }
+            b')' if !quoted => {
+                if depth == 2 {
+                    let list = list_open? + 1..at;
+                    let coords: Vec<&str> = text[list.clone()].split(',').collect();
+                    if coords.len() != 3 {
+                        return None;
+                    }
+                    let raw = coords[2];
+                    let trimmed = raw.trim();
+                    let start = list.start
+                        + coords[0].len()
+                        + 1
+                        + coords[1].len()
+                        + 1
+                        + (raw.len() - raw.trim_start().len());
+                    return Some((start..start + trimmed.len(), trimmed.parse().ok()?));
+                }
+                depth = depth.checked_sub(1)?;
+            }
+            b';' if !quoted && depth == 0 => return None,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Format a coordinate as a STEP real literal (must contain a decimal point).
+fn format_step_real(value: f64) -> String {
+    if value == 0.0 {
+        return "0.0".to_string();
+    }
+    let mut text = format!("{value:.9}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.push('0');
+    }
+    text
 }
 
 /// Reject empty/error-page/truncated responses before embedding them as STEP.
@@ -269,6 +476,126 @@ pub fn normalize_step(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(result.into_bytes())
 }
 
+
+#[cfg(test)]
+mod standoff_tests {
+    use super::*;
+
+    fn step_with(points: &[[f64; 3]]) -> Vec<u8> {
+        let mut text = String::from("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n");
+        for (index, [x, y, z]) in points.iter().enumerate() {
+            text.push_str(&format!(
+                "#{index} = CARTESIAN_POINT ( 'NONE',  ( {x}, {y}, {z} ) ) ;\n"
+            ));
+        }
+        text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        text.into_bytes()
+    }
+
+    fn min_z(step: &[u8]) -> f64 {
+        let text = std::str::from_utf8(step).unwrap();
+        text.lines()
+            .filter_map(|line| line.rsplit("( ").next())
+            .filter_map(|coords| coords.trim_end_matches([')', ';', ' ']).split(',').nth(2))
+            .filter_map(|z| z.trim().parse::<f64>().ok())
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn negative_standoff_is_baked_into_geometry_and_zeroed() {
+        // Sample shape (C5301791/C5301796): geometry underside at +1.5 mm,
+        // translation_z -1.5 mm; AD does not draw the negative standoff.
+        let points = (0..40)
+            .map(|index| {
+                let t = index as f64 / 39.0;
+                [-2.0 + 4.0 * t, -1.0 + 2.0 * (t * 5.0).fract(), 1.5 + 1.4 * (t * 3.0).fract()]
+            })
+            .collect::<Vec<_>>();
+        let step = step_with(&points);
+        let mut model = Ee3dModel { translation_z_mm: -1.5, ..Default::default() };
+        let net_before = min_z(&step) + model.translation_z_mm;
+        let baked = bake_negative_standoff(&mut model, step);
+        assert_eq!(model.translation_z_mm, 0.0);
+        assert!((min_z(&baked) + model.translation_z_mm - net_before).abs() < 1e-6);
+        assert!(min_z(&baked).abs() < 0.01, "underside on board: {}", min_z(&baked));
+    }
+
+    fn bounded_step(points: &[[f64; 3]]) -> Vec<u8> {
+        let mut text = String::from(
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+             #900=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+             #901=ADVANCED_BREP_SHAPE_REPRESENTATION('sample',(),#900);\n",
+        );
+        for (index, [x, y, z]) in points.iter().enumerate() {
+            text.push_str(&format!(
+                "#{index} = CARTESIAN_POINT ( 'NONE',  ( {x}, {y}, {z} ) ) ;\n\
+                 #{} = VERTEX_POINT ( 'NONE', #{index} ) ;\n",
+                100 + index
+            ));
+        }
+        text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        text.into_bytes()
+    }
+
+    #[test]
+    fn attach_records_body_elevations_for_baked_and_center_origin_models() {
+        // C5301791/C5301796 shape: geometry underside at +1.5 mm, authored
+        // elevation 0, so DZ would be -1.5 mm and gets baked to 0. The body
+        // prism must still span underside 0 to top 1.4 mm; writing both
+        // heights as 0 left AD with no 2D outline to draw.
+        let step = bounded_step(&[[-2.0, -1.0, 1.5], [2.0, 1.0, 2.9], [0.0, 0.0, 2.9]]);
+        let mut model = Ee3dModel { uuid: "baked".into(), ..Default::default() };
+        let mut library = Library::default();
+        attach_3d_model(&mut library, &mut model, step).unwrap();
+        assert_eq!(model.translation_z_mm, 0.0);
+        assert!(model.body_standoff_mm.unwrap().abs() < 1e-9);
+        assert!((model.body_overall_mm.unwrap() - 1.4).abs() < 1e-9);
+
+        // Center-origin SMD: DZ lifts the model by half its height, but the
+        // prism elevations are underside 0 / top 0.8 mm, not DZ-based.
+        let step = bounded_step(&[[-0.8, -0.4, -0.4], [0.8, 0.4, 0.4], [0.0, 0.0, 0.4]]);
+        let mut model = Ee3dModel { uuid: "smd".into(), ..Default::default() };
+        attach_3d_model(&mut library, &mut model, step).unwrap();
+        assert!((model.translation_z_mm - 0.4).abs() < 1e-9);
+        assert!(model.body_standoff_mm.unwrap().abs() < 1e-9);
+        assert!((model.body_overall_mm.unwrap() - 0.8).abs() < 1e-9);
+        assert_eq!(library.models.len(), 2);
+    }
+
+    #[test]
+    fn positive_and_zero_standoff_keep_translation_and_geometry() {
+        let step = step_with(&[[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]);
+        let mut model = Ee3dModel { translation_z_mm: 0.5, ..Default::default() };
+        assert_eq!(bake_negative_standoff(&mut model, step.clone()), step);
+        assert_eq!(model.translation_z_mm, 0.5);
+        let mut model = Ee3dModel::default();
+        assert_eq!(bake_negative_standoff(&mut model, step.clone()), step);
+    }
+
+    #[test]
+    fn rotated_model_keeps_negative_translation() {
+        let step = step_with(&[[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]);
+        let mut model = Ee3dModel { translation_z_mm: -1.5, rotation_x_deg: 90.0, ..Default::default() };
+        assert_eq!(bake_negative_standoff(&mut model, step.clone()), step);
+        assert_eq!(model.translation_z_mm, -1.5);
+    }
+
+    #[test]
+    fn shift_step_z_skips_2d_points_strings_and_comments() {
+        let step = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+            #1 = CARTESIAN_POINT ( 'CARTESIAN_POINT ( 9, 9, 9 )', ( 1.0, 2.0, 3.0 ) ) ;\n\
+            #2 = CARTESIAN_POINT ( '', ( 0.5, 0.5 ) ) ;\n\
+            /* CARTESIAN_POINT ( '', ( 9, 9, 9 ) ) */\n\
+            ENDSEC;\nEND-ISO-10303-21;\n";
+        let shifted = shift_step_z(step, -1.5).unwrap();
+        let text = std::str::from_utf8(&shifted).unwrap();
+        assert!(text.contains("( 1.0, 2.0, 1.5 )"), "{text}");
+        assert!(text.contains("'CARTESIAN_POINT ( 9, 9, 9 )'"), "{text}");
+        assert!(text.contains("( 0.5, 0.5 )"), "{text}");
+        assert!(text.contains("/* CARTESIAN_POINT ( '', ( 9, 9, 9 ) ) */"), "{text}");
+    }
+}
+
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
@@ -308,6 +635,8 @@ mod encoding_tests {
             rotation_y_deg: 0.0,
             rotation_z_deg: 0.0,
             projection_xy_mm: None,
+            body_standoff_mm: None,
+            body_overall_mm: None,
             raw_step: None,
         };
         assert!(align_z_to_surface(&mut smd, center_origin_step));

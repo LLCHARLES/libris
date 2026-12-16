@@ -11,7 +11,7 @@ class ProjectLibraryBindingTests {
   project.GetField("ProjectPath").SetValue(null,path);
   var members=(IList)project.GetField("Members").GetValue(null);var events=(IList)project.GetField("Events").GetValue(null);
   var type=typeof(LibraryStore).Assembly.GetType("LibrarySearch.HostLibraryRefresh",true);var refresh=type.GetMethod("Refresh",BindingFlags.Instance|BindingFlags.NonPublic);var manager=Activator.CreateInstance(type,true);
-  var files=new ProjectFiles{SymbolPath=Path.Combine(root,"LibrarySearch.SchLib"),FootprintPath=Path.Combine(root,"LibrarySearch.PcbLib"),Revision="one"};
+  var files=new ProjectFiles{SymbolPath=Path.Combine(root,"Libris.SchLib"),FootprintPath=Path.Combine(root,"Libris.PcbLib"),Revision="one"};
   Func<bool> run=()=>{var arguments=refresh.GetParameters().Length==3?new object[]{files,null,Path.Combine(root,"test.SchDoc")+"\n"+path+"\nSCH"}:new object[]{files,null};return (bool)refresh.Invoke(manager,arguments);};
   Check(run()&&members.Count==2,"both project libraries are registered before first refresh");
   Check(events.Count==3&&((string)events[0]).StartsWith("attach:")&&((string)events[1]).StartsWith("attach:")&&(string)events[2]=="refresh","attachment order precedes native refresh");

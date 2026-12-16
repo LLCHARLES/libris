@@ -11,14 +11,14 @@ class UnifiedRecoveryTests {
  static void Copy(string source,string target){Directory.CreateDirectory(target);foreach(var p in Directory.GetFiles(source))File.Copy(p,Path.Combine(target,Path.GetFileName(p)));foreach(var p in Directory.GetDirectories(source))Copy(p,Path.Combine(target,Path.GetFileName(p)));}
  static int Main(string[] args){try{
   string root=Path.GetFullPath(args[0]);Directory.CreateDirectory(root);string cache=Path.Combine(root,"downloads");Copy(Path.GetFullPath(args[2]),cache);
-  string global=Path.Combine(cache,"Unified"),stateFile=Path.Combine(global,"state.json");var before=Json.Read<State>(stateFile);string oldPcb=LibraryStore.Hash(Path.Combine(global,"LibrarySearch.PcbLib"));
+  string global=Path.Combine(cache,"Unified"),stateFile=Path.Combine(global,"state.json");var before=Json.Read<State>(stateFile);string oldPcb=LibraryStore.Hash(Path.Combine(global,"Libris.PcbLib"));
   var store=new LibraryStore(cache);string[] index=Directory.GetFiles(Path.Combine(cache,"Index"),"*.json");var hashes=index.Select(LibraryStore.Hash).ToArray();
-  string project=Path.Combine(root,"project","test.PrjPcb"),projectLib=Path.Combine(root,"project","Libraries","LibrarySearch","Unified");Directory.CreateDirectory(Path.GetDirectoryName(project));File.WriteAllText(project,"[Design]");Copy(global,projectLib);
+  string project=Path.Combine(root,"project","test.PrjPcb"),projectLib=Path.Combine(root,"project","Libraries","Libris","Unified");Directory.CreateDirectory(Path.GetDirectoryName(project));File.WriteAllText(project,"[Design]");Copy(global,projectLib);
   var manager=typeof(LibraryStore).Assembly.GetType("LibrarySearch.UnifiedLibrary",true);var flags=BindingFlags.Static|BindingFlags.NonPublic;
   manager.GetMethod("Configure",flags).Invoke(null,new object[]{Path.Combine(Path.GetFullPath(args[1]),"online","bin","easyeda2altium.exe")});
   manager.GetMethod("Ensure",flags).Invoke(null,new object[]{store,CancellationToken.None,null});var after=Json.Read<State>(stateFile);
   Check(after.Symbols==before.Symbols&&after.Footprints==before.Footprints&&after.Models==before.Models,"rc3 store migration retains every downloaded symbol, footprint and model");
-  Check(LibraryStore.Hash(Path.Combine(global,"LibrarySearch.PcbLib"))!=oldPcb&&after.Signature!=before.Signature,"existing rc3 total is rebuilt automatically without redownloading");
+  Check(LibraryStore.Hash(Path.Combine(global,"Libris.PcbLib"))!=oldPcb&&after.Signature!=before.Signature,"existing rc3 total is rebuilt automatically without redownloading");
   Check(index.Select(LibraryStore.Hash).SequenceEqual(hashes),"recovery leaves original package indices and download identities untouched");
   var records=store.LoadDownloaded();Check(records.Length==after.Symbols+after.Footprints,"all downloaded records remain available after recovery");
   var selected=records.First(r=>r.Kind=="Symbol"&&r.Code=="C365735");LibraryStore.CopyToProject(selected,project);

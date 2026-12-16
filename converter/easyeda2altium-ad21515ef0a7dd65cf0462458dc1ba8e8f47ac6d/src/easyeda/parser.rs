@@ -53,6 +53,13 @@ pub fn parse_symbol(api_result: &Value) -> Result<EeSymbol> {
     let lcsc = api_result.get("lcsc").cloned().unwrap_or(Value::Null);
     let description = safe_string(api_result.get("description").unwrap_or(&Value::Null));
     let mut sym = build_symbol_unit(datastr, &c_para, &lcsc, &bbox, head, &description)?;
+    // Some sources carry product attributes beside the CAD data instead of
+    // inside c_para; keep them for Comment/description assembly.
+    for extra in scalar_attributes(api_result.get("attributes").unwrap_or(&Value::Null)) {
+        if !sym.info.attributes.iter().any(|(key, _)| key.eq_ignore_ascii_case(&extra.0)) {
+            sym.info.attributes.push(extra);
+        }
+    }
 
     // Sub-symbols for multi-unit components.
     if let Some(arr) = api_result.get("subparts").and_then(|v| v.as_array()) {
@@ -109,6 +116,7 @@ fn build_symbol_unit(
         lcsc_id: safe_string(lcsc.get("number").unwrap_or(&Value::Null)),
         keywords: tags_to_string(datastr.get("tags")),
         description: description.to_string(),
+        attributes: scalar_attributes(c_para),
     };
 
     let bbox_x = safe_float(bbox.get("x").unwrap_or(&Value::Null));
@@ -150,6 +158,22 @@ fn build_symbol_unit(
         }
     }
     Ok(sym)
+}
+
+/// Scalar entries of a JSON object as attribute pairs (strings and numbers).
+fn scalar_attributes(value: &Value) -> Vec<(String, String)> {
+    let Some(object) = value.as_object() else { return Vec::new() };
+    object
+        .iter()
+        .filter_map(|(key, v)| {
+            let text = match v {
+                Value::String(text) => text.trim().to_string(),
+                Value::Number(number) => number.to_string(),
+                _ => return None,
+            };
+            (!text.is_empty()).then(|| (key.clone(), text))
+        })
+        .collect()
 }
 
 fn pick_str(c_para: &Value, keys: &[&str]) -> String {
@@ -228,7 +252,7 @@ fn parse_pin(shape: &str, sym: &mut EeSymbol) {
         Some((parts.next()?.trim().parse::<f64>().ok()?, parts.next()?.trim().parse::<f64>().ok()?))
     }).filter(|(x,y)| x.is_finite() && y.is_finite());
     let (pos_x, pos_y) = snap.unwrap_or((anchor_x, anchor_y));
-    let rotation = parse_i(at(&settings, 6));
+    let mut rotation = parse_i(at(&settings, 6));
 
     // Pin number lives in segment 4[4] (per Python's importer)
     let designator = if segments.len() > 4 {
@@ -258,7 +282,40 @@ fn parse_pin(shape: &str, sym: &mut EeSymbol) {
             (matches(start, end) || matches(end, start))
                 && (anchor_on_line_end(start) || anchor_on_line_end(end))
         });
-        if valid { length } else { f64::NAN }
+        if valid {
+            length
+        } else if length > 0.0 {
+            // local.54 (C89855 MT9700): some sources write the rotation
+            // field with the opposite convention (connection->body instead
+            // of body->connection), exactly 180 degrees off the drawn line
+            // on every pin. The line itself is exact: endpoints land on the
+            // connection point and the body edge, so accept that one flip
+            // and correct the rotation to the geometry. Perpendicular or
+            // non-cardinal mismatches stay rejected; length is still the
+            // drawn line length, never guessed.
+            let flipped = pin_path_endpoints(path).is_some_and(|(start, end)| {
+                let expected = match rotation.rem_euclid(360) {
+                    0 => (pos_x + length, pos_y), 90 => (pos_x, pos_y - length),
+                    180 => (pos_x - length, pos_y), 270 => (pos_x, pos_y + length),
+                    _ => return false,
+                };
+                let matches = |connection: (f64, f64), body: (f64, f64)| {
+                    (connection.0 - pos_x).hypot(connection.1 - pos_y) < 1e-6
+                        && (body.0 - expected.0).hypot(body.1 - expected.1) < 1e-6
+                };
+                let anchor_on_line_end = |p: (f64,f64)| (p.0-anchor_x).hypot(p.1-anchor_y) < 1e-6;
+                (matches(start, end) || matches(end, start))
+                    && (anchor_on_line_end(start) || anchor_on_line_end(end))
+            });
+            if flipped {
+                rotation = (rotation + 180).rem_euclid(360);
+                length
+            } else {
+                f64::NAN
+            }
+        } else {
+            f64::NAN
+        }
     } else {
         f64::NAN
     };
@@ -325,6 +382,14 @@ fn derive_pin_length(path: &str) -> f64 {
     pin_path_endpoints(path).map(|(a, b)| (b.0-a.0).hypot(b.1-a.1)).unwrap_or(f64::NAN)
 }
 
+/// Source fill "#RRGGBB" -> BGR; "none"/empty/unparsable -> None.
+fn source_fill_color(value: Option<&str>) -> Option<i32> {
+    let hex = value?.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+    let rgb = i32::from_str_radix(hex, 16).ok()?;
+    Some(((rgb & 255) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 255))
+}
+
 fn parse_rectangle(shape: &str, sym: &mut EeSymbol) {
     // R~x~y~rx~ry~width~height~stroke~stroke_width~stroke_style~fill~id~locked
     // OR R~x~y~~~width~height~... (no rounded corners)
@@ -348,6 +413,7 @@ fn parse_rectangle(shape: &str, sym: &mut EeSymbol) {
         width,
         height,
         fill,
+        fill_color: source_fill_color(at(&parts, fill_idx)),
     });
 }
 
@@ -364,6 +430,7 @@ fn parse_circle(shape: &str, sym: &mut EeSymbol) {
         center_y: parse_f(at(&parts, 2)),
         radius: parse_f(at(&parts, 3)),
         fill: !matches!(fill_color, "" | "none" | "None"),
+        fill_color: source_fill_color(at(&parts, 7)),
     });
 }
 
@@ -381,6 +448,7 @@ fn parse_ellipse(shape: &str, sym: &mut EeSymbol) {
         radius_x: parse_f(at(&parts, 3)),
         radius_y: parse_f(at(&parts, 4)),
         fill: !matches!(fill_color, "" | "none" | "None"),
+        fill_color: source_fill_color(at(&parts, 8)),
     });
 }
 
@@ -393,7 +461,7 @@ fn parse_polyline(shape: &str, sym: &mut EeSymbol, closed: bool) {
     let points = parse_point_pairs(parts[1]);
     let fill_color = at(&parts, 5).unwrap_or("none");
     let fill = closed || !matches!(fill_color, "" | "none" | "None");
-    sym.polylines.push(EeSymbolPolyline { points, fill, stroke_width: at(&parts, 3).and_then(|s|s.parse().ok()).unwrap_or(1.0) });
+    sym.polylines.push(EeSymbolPolyline { points, fill, fill_color: source_fill_color(at(&parts, 5)), stroke_width: at(&parts, 3).and_then(|s|s.parse().ok()).unwrap_or(1.0) });
 }
 
 fn parse_point_pairs(s: &str) -> Vec<(f64, f64)> {
@@ -415,9 +483,10 @@ fn parse_symbol_path(shape: &str, sym: &mut EeSymbol) {
         return;
     };
     let fill = !matches!(at(&parts, 5).unwrap_or("none"), "" | "none" | "None");
+    let fill_color = source_fill_color(at(&parts, 5));
     if let Some(polylines) = symbol_path_polylines(path, fill) {
         let width=at(&parts,3).and_then(|s|s.parse().ok()).unwrap_or(1.0);
-        sym.polylines.extend(polylines.into_iter().map(|mut line|{line.stroke_width=width;line}));
+        sym.polylines.extend(polylines.into_iter().map(|mut line|{line.stroke_width=width;line.fill_color=fill_color;line}));
     } else {
         eprintln!("[easyeda2altium] warning: unsupported or invalid symbol PT path");
     }
@@ -425,7 +494,7 @@ fn parse_symbol_path(shape: &str, sym: &mut EeSymbol) {
 
 fn symbol_path_polylines(path: &str, fill: bool) -> Option<Vec<EeSymbolPolyline>> {
     Some(super::geometry::path_polylines(path)?.into_iter()
-        .map(|points| EeSymbolPolyline { points, fill, stroke_width: 1.0 }).collect())
+        .map(|points| EeSymbolPolyline { points, fill, fill_color: None, stroke_width: 1.0 }).collect())
 }
 
 fn parse_arc(shape: &str, sym: &mut EeSymbol) {
@@ -506,8 +575,22 @@ pub fn parse_footprint(api_result: &Value) -> Result<EeFootprint> {
             && !title.contains("-TH_")
     };
 
+    // Footprint name fallback chain: source package name, package title,
+    // symbol-side package, then a readable FP_<code>. Never an LS_ hash
+    // name and never empty (empty names broke unified-library merging).
+    let symbol_package = api_result.pointer("/dataStr/head/c_para/package")
+        .and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let lcsc_code = api_result.pointer("/lcsc/number")
+        .and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let footprint_name = [
+        safe_string(c_para.get("package").unwrap_or(&Value::Null)),
+        title.trim().to_string(),
+        symbol_package,
+    ].into_iter().map(|n| n.trim().to_string())
+        .find(|n| !n.is_empty() && !n.starts_with("LS_"))
+        .unwrap_or_else(|| if lcsc_code.is_empty() { "FOOTPRINT".to_string() } else { format!("FP_{lcsc_code}") });
     let info = EeFootprintInfo {
-        name: safe_string(c_para.get("package").unwrap_or(&Value::Null)),
+        name: footprint_name,
         fp_type: if is_smd { "smd".into() } else { "tht".into() },
         model_3d_uuid: safe_string(c_para.get("3DModel").unwrap_or(&Value::Null)),
         manufacturer: pick_str(&c_para, &["Manufacturer", "BOM_Manufacturer"]),
@@ -518,7 +601,21 @@ pub fn parse_footprint(api_result: &Value) -> Result<EeFootprint> {
                 .and_then(|v| v.get("number"))
                 .unwrap_or(&Value::Null),
         ),
-        description: safe_string(api_result.get("description").unwrap_or(&Value::Null)),
+        // Source footprint description; the component description belongs to
+        // the symbol. Fall back to the package title only when it says more
+        // than the footprint name itself.
+        description: {
+            let own = safe_string(pkg.get("description").unwrap_or(&Value::Null));
+            if !own.trim().is_empty() {
+                own
+            } else if !title.trim().is_empty()
+                && !title.trim().eq_ignore_ascii_case(c_para.get("package").and_then(Value::as_str).unwrap_or(""))
+            {
+                title.clone()
+            } else {
+                String::new()
+            }
+        },
     };
 
     let bbox_x = safe_float(head.get("x").unwrap_or(&Value::Null));
@@ -778,6 +875,8 @@ fn parse_svgnode_model(node: &Value, canvas_ox: f64, canvas_oy: f64) -> Option<E
         rotation_y_deg: c_rot.get(1).copied().unwrap_or(0.0),
         rotation_z_deg: c_rot.get(2).copied().unwrap_or(0.0),
         projection_xy_mm: None,
+        body_standoff_mm: None,
+        body_overall_mm: None,
         raw_step: None,
     })
 }
@@ -855,6 +954,52 @@ mod tests {
     fn inconsistent_snap_point_is_still_rejected() {
         let mut symbol=EeSymbol::default();
         parse_pin("P~show~0~1~-20~10~180~p1~0^^-40~10^^M -20 10 h -10~#800^^0~-6~10~0~G~start^^0~-14~6~0~1~end^^0^^0",&mut symbol);
+        assert!(symbol.pins[0].pin_length.is_nan());
+    }
+
+    #[test]
+    fn mt9700_flipped_rotation_convention_uses_drawn_line() {
+        // C89855 MT9700 real source shapes (lceda.cn, 2026-12-16): body
+        // rect x370..430, left pins connect at x350 with rotation 0 and
+        // right pins at x450 with rotation 180 -- exactly opposite the
+        // usual convention, while every line is 20 long and lands on the
+        // body edge. Length and corrected rotation come from the line.
+        let mut symbol = EeSymbol::default();
+        for shape in [
+            "P~show~0~1~350~290~0~gge3~0^^350~290^^M 350 290 h 20~#880000^^1~372~293~0~VOUT~start~~~#0000FF^^1~365~289~0~1~end~~~#0000FF^^0~373~290^^0~M 370 287 L 367 290 L 370 293",
+            "P~show~0~2~350~300~0~gge10~0^^350~300^^M 350 300 h 20~#880000^^1~372~303~0~GND~start~~~#0000FF^^1~365~299~0~2~end~~~#0000FF^^0~373~300^^0~M 370 297 L 367 300 L 370 303",
+            "P~show~0~3~350~310~0~gge19~0^^350~310^^M 350 310 h 20~#880000^^1~372~313~0~SET~start~~~#0000FF^^1~365~309~0~3~end~~~#0000FF^^0~373~310^^0~M 370 307 L 367 310 L 370 313",
+            "P~show~0~4~450~310~180~gge26~0^^450~310^^M 450 310 h -20~#880000^^1~428~313~0~EN~end~~~#0000FF^^1~435~309~0~4~start~~~#0000FF^^0~427~310^^0~M 430 313 L 433 310 L 430 307",
+            "P~show~0~5~450~290~180~gge33~0^^450~290^^M 450 290 h -20~#880000^^1~428~293~0~VIN~end~~~#0000FF^^1~435~289~0~5~start~~~#0000FF^^0~427~290^^0~M 430 293 L 433 290 L 430 287",
+        ] {
+            parse_pin(shape, &mut symbol);
+        }
+        assert_eq!(
+            symbol.pins.iter().map(|p| (p.designator.as_str(), p.pos_x, p.pos_y, p.pin_length, p.rotation_deg)).collect::<Vec<_>>(),
+            vec![
+                ("1", 350.0, 290.0, 20.0, 180),
+                ("2", 350.0, 300.0, 20.0, 180),
+                ("3", 350.0, 310.0, 20.0, 180),
+                ("4", 450.0, 310.0, 20.0, 0),
+                ("5", 450.0, 290.0, 20.0, 0),
+            ]
+        );
+        // Converted AD pins: body-side location on the rect edge
+        // (origin at symbol centre 400,300 for this check via bbox).
+        symbol.bbox = EeBbox { x: 400.0, y: 300.0, width: 102.0, height: 40.4 };
+        let comp = crate::convert::symbol::convert_symbol(&symbol, &[], false);
+        use altium::coord::CoordPoint;
+        assert_eq!(comp.pins[0].location, CoordPoint::mils(-300.0, 100.0)); // no rect in this fixture: no trim
+        assert_eq!(comp.pins[3].location, CoordPoint::mils(300.0, -100.0));
+        assert!(comp.pins.iter().all(|p| p.length == altium::coord::Coord::from_mils(200.0)));
+    }
+
+    #[test]
+    fn perpendicular_rotation_mismatch_is_still_rejected() {
+        // Rotation says body below, line goes right: not the 180-degree
+        // convention flip, still refuse rather than guess.
+        let mut symbol = EeSymbol::default();
+        parse_pin("P~show~0~1~350~290~90~p1~0^^350~290^^M 350 290 h 20~#880000^^1~372~293~0~VOUT~start^^1~365~289~0~1~end^^0^^0", &mut symbol);
         assert!(symbol.pins[0].pin_length.is_nan());
     }
 

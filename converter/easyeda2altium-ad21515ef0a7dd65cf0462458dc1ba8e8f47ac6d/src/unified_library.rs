@@ -6,13 +6,19 @@ use crate::{Error,Result};
 
 #[derive(Deserialize)]
 #[serde(rename_all="PascalCase")]
-pub struct Input {pub code:Option<String>,pub symbol_name:Option<String>,pub symbol_alias:Option<String>,pub footprint_name:Option<String>,pub footprint_alias:Option<String>,pub symbol_path:String,pub footprint_path:String,pub footprint_content_hash:Option<String>}
+pub struct Input {pub code:Option<String>,pub symbol_name:Option<String>,pub symbol_alias:Option<String>,pub footprint_name:Option<String>,pub footprint_alias:Option<String>,pub symbol_path:String,pub footprint_path:String,pub footprint_content_hash:Option<String>,#[serde(default)]pub designator:Option<String>}
 #[derive(Deserialize)]
 #[serde(rename_all="PascalCase")]
 pub struct Request {pub model_namespace:String,pub entries:Vec<Input>}
+#[derive(Serialize,Clone)]
+#[serde(rename_all="PascalCase")]
+pub struct MergedName {pub code:String,pub symbol_name:String,pub footprint_name:String}
 #[derive(Serialize)]
 #[serde(rename_all="PascalCase")]
-pub struct Summary {pub schema_version:u32,pub symbols:usize,pub footprints:usize,pub models:usize}
+pub struct Summary {pub schema_version:u32,pub symbols:usize,pub footprints:usize,pub models:usize,
+ /// Actual library names per identified entry, after same-name
+ /// disambiguation; placement must use these, not the requested aliases.
+ pub names:Vec<MergedName>}
 
 fn invalid(message:&str)->Error{Error::InvalidArg(message.into())}
 
@@ -121,12 +127,30 @@ fn remap_fonts(component:&mut sch::Component,map:&BTreeMap<i32,i32>)->Result<()>
  Ok(())
 }
 
+/// A body whose container prism has no positive height
+/// (`OVERALLHEIGHT <= STANDOFFHEIGHT`, both written as 0 by older
+/// converters) is not drawn by AD in 2D. Only embedded STEP bodies can be
+/// repaired from their geometry; extruded bodies and bodies a user has
+/// already sized in AD (positive height) are left alone.
+fn degenerate_step_body(body:&pcb::primitives::ComponentBody)->bool{
+ body.model_embed&&body.overall_height<=body.standoff_height&&body.model_id.as_deref()
+  .is_some_and(|id|id.chars().any(|c|c.is_ascii_hexdigit()&&c!='0'))
+}
+fn normalized_model_id(id:&str)->String{
+ id.chars().filter(|c|c.is_ascii_hexdigit()).map(|c|c.to_ascii_uppercase()).collect()
+}
+
 pub fn merge(request:&Request,output:&Path)->Result<Summary>{
  if request.entries.len()>20000{return Err(invalid("too many library inputs"));}
  let namespace=u128::from_str_radix(&request.model_namespace,16).map_err(|_|invalid("invalid model namespace"))?;
  if request.model_namespace.len()!=32{return Err(invalid("invalid model namespace length"));}
  let mut sch=sch::Library::default();let mut pcb=pcb::Library::default();crate::cli::populate_pcb_library_defaults(&mut pcb);
- let mut font_table=Vec::new();let mut symbols=BTreeSet::new();let mut footprints=BTreeMap::new();let mut model_sequence=0u128;
+ let mut font_table=Vec::new();
+ // lower-case name -> owning LCSC code (symbols) / (content hash, actual name)
+ let mut symbols:BTreeMap<String,Option<String>>=BTreeMap::new();
+ let mut footprints:BTreeMap<String,(Option<String>,String)>=BTreeMap::new();
+ let mut merged_names:Vec<MergedName>=Vec::new();
+ let mut model_sequence=0u128;
  for input in &request.entries {
   let source_sch=sch::Library::from_bytes(bytes(&input.symbol_path)?)?;
   let source_pcb=pcb::Library::from_bytes_keep_compressed(bytes(&input.footprint_path)?)?;
@@ -138,24 +162,80 @@ pub fn merge(request:&Request,output:&Path)->Result<Summary>{
    if input.symbol_name.as_deref()!=Some(source_sch.components[0].name.as_str())||input.footprint_name.as_deref()!=Some(source_pcb.components[0].name.as_str()){return Err(invalid(&format!("downloaded pair metadata does not match library: {} / {}",source_sch.components[0].name,source_pcb.components[0].name)));}
   }
   let font_map=fonts(&source_sch,&mut sch,&mut font_table)?;
+  // Identified pairs (downloaded or adopted override) carry a content hash
+  // so a shared source footprint name (many C0603) merges only when the
+  // content really is identical; compute it when the caller did not.
+  let content_hash=input.footprint_content_hash.clone().or_else(||
+   input.code.as_ref().and_then(|_|crate::slot_repair::footprint_content_hash(Path::new(&input.footprint_path)).ok()));
+  let mut footprint_renames:BTreeMap<String,String>=BTreeMap::new();
+  let mut actual_footprint:Option<String>=None;
   let mut used_models=BTreeSet::new();let mut selected=Vec::new();
+  // Repair zero-height body prisms in already-downloaded libraries so a
+  // cached part gains its 2D outline on the next placement without a
+  // cache clear. The keep-compressed parse above has no STEP text, so
+  // only inputs that actually contain a degenerate body are re-read with
+  // model decompression; a failed re-read keeps the previous behaviour.
+  let repair_steps:BTreeMap<String,String>=if source_pcb.components.iter()
+   .flat_map(|component|&component.component_bodies).any(degenerate_step_body){
+   bytes(&input.footprint_path).ok().and_then(|raw|pcb::Library::from_bytes(raw).ok())
+    .map(|library|library.models.into_iter().filter(|model|!model.step_data.is_empty())
+     .map(|model|(normalized_model_id(&model.id),model.step_data)).collect())
+    .unwrap_or_default()
+  }else{BTreeMap::new()};
   for mut component in source_pcb.components {
    for body in &mut component.component_bodies {
     let bottom=crate::body_layers::is_bottom(body,source_pcb.library_parameters.as_ref());
     crate::body_layers::set_body_layer(body,bottom);
-   }
-   if input.code.is_some(){component.name=input.footprint_alias.clone().filter(|s|!s.is_empty()&&s.is_ascii()&&!s.contains(['|','/','\\'])).ok_or_else(||invalid("missing footprint alias"))?;}
-   match footprints.entry(component.name.to_lowercase()) {
-    std::collections::btree_map::Entry::Occupied(existing) => {
-     if let (Some(previous),Some(current))=(existing.get(),input.footprint_content_hash.as_ref()) {
-      if previous!=current{return Err(invalid(&format!("footprint name matches different content: {}",component.name)));}
+    if degenerate_step_body(body){
+     if let Some((standoff,overall))=body.model_id.as_deref()
+      .and_then(|id|repair_steps.get(&normalized_model_id(id)))
+      .and_then(|step|crate::convert::model3d::body_elevations_mm(step.as_bytes(),
+       body.model_3d_rot_x,body.model_3d_rot_y,body.model_3d_rot_z,body.model_3d_dz.to_mm())){
+      body.standoff_height=altium::coord::Coord::from_mm(standoff);
+      body.overall_height=altium::coord::Coord::from_mm(overall);
+      if let Some(extra)=&mut body.additional_parameters{
+       extra.retain(|key,_|!key.eq_ignore_ascii_case("STANDOFFHEIGHT")&&!key.eq_ignore_ascii_case("OVERALLHEIGHT"));
+      }
      }
-     continue;
     }
-    std::collections::btree_map::Entry::Vacant(slot) => {slot.insert(input.footprint_content_hash.clone());}
    }
-   if input.footprint_content_hash.is_some() {
-    component.description = None;
+   for body in &component.component_bodies{
+    if body.overall_height>component.height{component.height=body.overall_height;}
+   }
+   let source_footprint_name=component.name.clone();
+   if input.code.is_some(){component.name=input.footprint_alias.clone().filter(|s|!s.is_empty()&&s.is_ascii()&&!s.contains(['|','/','\\'])).ok_or_else(||invalid("missing footprint alias"))?;}
+   // Same source name: identical content shares one footprint; different
+   // content is never silently overwritten -- the later identified entry
+   // gets a content-hash suffix and its symbol link follows (below).
+   // Unidentified carried aggregates keep first-wins dedup, as before.
+   match footprints.get(&component.name.to_lowercase()).cloned() {
+    Some((previous_hash,previous_name)) => {
+     let identical=match (&previous_hash,&content_hash) {
+      (Some(a),Some(b))=>a==b,
+      _=>input.code.is_none(),
+     };
+     if identical {
+      footprint_renames.insert(source_footprint_name.to_lowercase(),previous_name.clone());
+      if input.code.is_some(){actual_footprint=Some(previous_name);}
+      continue;
+     }
+     let suffix=content_hash.as_deref().map(|hash|hash[..12.min(hash.len())].to_ascii_uppercase())
+      .unwrap_or_else(||input.code.clone().unwrap_or_default());
+     let mut renamed=format!("{}_{}",component.name,suffix);
+     let mut counter=2;
+     while footprints.contains_key(&renamed.to_lowercase()) {
+      renamed=format!("{}_{}_{}",component.name,suffix,counter);counter+=1;
+     }
+     component.name=renamed;
+     footprints.insert(component.name.to_lowercase(),(content_hash.clone(),component.name.clone()));
+    }
+    None => {footprints.insert(component.name.to_lowercase(),(content_hash.clone(),component.name.clone()));}
+   }
+   footprint_renames.insert(source_footprint_name.to_lowercase(),component.name.clone());
+   if input.code.is_some(){actual_footprint=Some(component.name.clone());}
+   if content_hash.is_some() {
+    // A shared footprint keeps its source footprint description, but not
+    // one component's identity parameters.
     component.additional_parameters.retain(|key,_| !["LCSC Part","MPN","Manufacturer"].iter().any(|field|key.eq_ignore_ascii_case(field)));
    }
    // A project aggregate can also contain names not issued by this plugin.
@@ -180,10 +260,31 @@ pub fn merge(request:&Request,output:&Path)->Result<Summary>{
    // The writer maps only names which cannot be used directly.
    pcb.components.push(component);
   }
+  let mut actual_symbol:Option<String>=None;
   for mut component in source_sch.components {
    if input.code.is_some() {
+    // Designator 编辑覆盖值写进符号参数，放置真正生效（local.18）。
+    if let Some(designator)=input.designator.as_deref().map(str::trim).filter(|v|!v.is_empty()&&v.len()<=16&&v.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'?'|'_'|'-'|'.'))) {
+     component.designator_prefix=Some(designator.to_owned());
+     let mut found=false;
+     for parameter in &mut component.parameters {
+      if parameter.name.eq_ignore_ascii_case("Designator") {parameter.value=designator.to_owned();found=true;}
+     }
+     if !found {
+      component.parameters.push(sch::primitives::Parameter{name:"Designator".into(),value:designator.to_owned(),is_visible:true,is_read_only:true,..Default::default()});
+     }
+    }
     component.name=input.symbol_alias.clone().filter(|s|!s.is_empty()&&s.is_ascii()&&!s.contains(['|','/','\\'])).ok_or_else(||invalid("missing symbol alias"))?;component.lib_reference=Some(component.name.clone());
-    for model in &mut component.implementations {if model.model_type.as_deref()==Some("PCBLIB"){model.model_name=input.footprint_alias.clone();}}
+    for model in &mut component.implementations {if model.model_type.as_deref()==Some("PCBLIB"){model.model_name=actual_footprint.clone().or_else(||input.footprint_alias.clone());}}
+   } else {
+    // Carried aggregate: follow a footprint rename from this same input.
+    for model in &mut component.implementations {
+     if model.model_type.as_deref()==Some("PCBLIB") {
+      if let Some(name)=&model.model_name {
+       if let Some(actual)=footprint_renames.get(&name.to_lowercase()){model.model_name=Some(actual.clone());}
+      }
+     }
+    }
    }
    for model in &mut component.implementations {
     if model.model_type.as_deref()==Some("PCBLIB") {
@@ -193,15 +294,41 @@ pub fn merge(request:&Request,output:&Path)->Result<Summary>{
      }
     }
    }
-   if !symbols.insert(component.name.to_lowercase()){continue;}
+   // Same model name from a different LCSC code is a different part:
+   // disambiguate with the code instead of silently dropping one. The
+   // same code again (override ahead of the downloaded original) and
+   // unidentified carried duplicates keep first-wins.
+   match symbols.get(&component.name.to_lowercase()).cloned() {
+    Some(owner) => {
+     let same_part=match (&owner,&input.code) {(Some(a),Some(b))=>a==b,_=>true};
+     if same_part {
+      if input.code.is_some(){actual_symbol=Some(component.name.clone());}
+      continue;
+     }
+     let mut renamed=format!("{}_{}",component.name,input.code.as_deref().unwrap_or_default());
+     let mut counter=2;
+     while symbols.contains_key(&renamed.to_lowercase()) {
+      renamed=format!("{}_{}_{}",component.name,input.code.as_deref().unwrap_or_default(),counter);counter+=1;
+     }
+     component.name=renamed;component.lib_reference=Some(component.name.clone());
+     symbols.insert(component.name.to_lowercase(),input.code.clone());
+    }
+    None => {symbols.insert(component.name.to_lowercase(),input.code.clone());}
+   }
+   if input.code.is_some(){actual_symbol=Some(component.name.clone());}
    remap_fonts(&mut component,&font_map)?;
    sch.section_keys.insert(component.name.clone(),format!("S{:08}",sch.components.len()));sch.components.push(component);
+  }
+  if let (Some(code),Some(symbol_name),Some(footprint_name))=(input.code.clone(),actual_symbol,actual_footprint) {
+   if !merged_names.iter().any(|name|name.code==code) {
+    merged_names.push(MergedName{code,symbol_name,footprint_name});
+   }
   }
  }
  for component in &sch.components {for model in &component.implementations{
   if model.model_type.as_deref()==Some("PCBLIB")&&model.model_name.as_ref().is_some_and(|name|!footprints.contains_key(&name.to_lowercase())){return Err(invalid("symbol references a missing footprint"));}
  }}
- let result=Summary{schema_version:1,symbols:sch.components.len(),footprints:pcb.components.len(),models:pcb.models.len()};
+ let result=Summary{schema_version:1,symbols:sch.components.len(),footprints:pcb.components.len(),models:pcb.models.len(),names:merged_names};
  let sch_bytes=sch.to_bytes()?;let pcb_bytes=pcb.to_bytes()?;
  let reread_sch=sch::Library::from_bytes(sch_bytes.clone())?;let reread_pcb=pcb::Library::from_bytes_keep_compressed(pcb_bytes.clone())?;
  if reread_sch.components.len()!=result.symbols||reread_pcb.components.len()!=result.footprints||reread_pcb.models.len()!=result.models{return Err(invalid(&format!("merged library readback failed: symbols {}/{}, footprints {}/{}, models {}/{}",reread_sch.components.len(),result.symbols,reread_pcb.components.len(),result.footprints,reread_pcb.models.len(),result.models)));}

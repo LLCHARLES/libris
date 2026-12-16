@@ -41,6 +41,9 @@ pub struct EeSymbolInfo {
     pub lcsc_id: String,
     pub keywords: String,
     pub description: String,
+    /// All scalar source attributes (c_para and friends), for Comment /
+    /// description assembly. Order is source order where known.
+    pub attributes: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +70,8 @@ pub struct EeSymbolRectangle {
     pub width: f64,
     pub height: f64,
     pub fill: bool,
+    /// Source fill color as BGR, when the shape is explicitly filled.
+    pub fill_color: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -76,6 +81,7 @@ pub struct EeSymbolCircle {
     pub center_y: f64,
     pub radius: f64,
     pub fill: bool,
+    pub fill_color: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -86,6 +92,7 @@ pub struct EeSymbolEllipse {
     pub radius_x: f64,
     pub radius_y: f64,
     pub fill: bool,
+    pub fill_color: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,6 +100,7 @@ pub struct EeSymbolPolyline {
     pub stroke_width: f64,
     pub points: Vec<(f64, f64)>,
     pub fill: bool,
+    pub fill_color: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -259,6 +267,14 @@ pub struct Ee3dModel {
     pub rotation_z_deg: f64,
     /// Bounds of the source 3D outline in footprint-local, Y-up millimeters.
     pub projection_xy_mm: Option<[[f64; 2]; 2]>,
+    /// Final underside/top elevations of the placed model above the board
+    /// surface, in millimeters. Filled in once the STEP geometry is known
+    /// (`attach_3d_model`); these become the Altium body's
+    /// `STANDOFFHEIGHT`/`OVERALLHEIGHT`. Leaving both at the `0` default
+    /// writes a degenerate zero-height container prism, which AD does not
+    /// draw or let the user select in 2D even though the STEP renders in 3D.
+    pub body_standoff_mm: Option<f64>,
+    pub body_overall_mm: Option<f64>,
     pub raw_step: Option<Vec<u8>>,
 }
 

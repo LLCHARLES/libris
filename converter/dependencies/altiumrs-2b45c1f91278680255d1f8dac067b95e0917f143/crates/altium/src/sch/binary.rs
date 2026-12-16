@@ -361,12 +361,14 @@ mod tests {
 
     #[test]
     fn line_width_indices() {
-        assert_eq!(line_width_from_index(0), Coord::from_mils(1.0));
-        assert_eq!(line_width_from_index(1), Coord::from_mils(2.0));
-        assert_eq!(line_width_from_index(2), Coord::from_mils(4.0));
-        assert_eq!(line_width_to_index(Coord::from_mils(1.0)), 0);
-        assert_eq!(line_width_to_index(Coord::from_mils(2.0)), 1);
-        assert_eq!(line_width_to_index(Coord::from_mils(4.0)), 2);
+        // AD TSize: Zero=0, Small=1, Medium=2, Large=3.
+        assert_eq!(line_width_from_index(0), Coord::from_mils(0.0));
+        assert_eq!(line_width_from_index(1), Coord::from_mils(1.0));
+        assert_eq!(line_width_from_index(2), Coord::from_mils(2.0));
+        assert_eq!(line_width_from_index(3), Coord::from_mils(4.0));
+        assert_eq!(line_width_to_index(Coord::from_mils(1.0)), 1);
+        assert_eq!(line_width_to_index(Coord::from_mils(2.0)), 2);
+        assert_eq!(line_width_to_index(Coord::from_mils(4.0)), 3);
     }
 
     #[test]

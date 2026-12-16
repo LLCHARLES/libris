@@ -15,7 +15,7 @@ namespace CSharpPlugin {
   public object InvokePluginFactory(IClient client){
    string system=Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
    string core=Path.Combine(system,LibrarySearch.HostRuntime.CoreFileName);
-   if(!File.Exists(core))throw new FileNotFoundException("LibrarySearch shared core is missing. Reinstall the matching complete package.",core);
+   if(!File.Exists(core))throw new FileNotFoundException("Libris shared core is missing. Reinstall the matching complete package.",core);
    Assembly.LoadFrom(core);
    return CreatePlugin();
   }
@@ -28,22 +28,22 @@ namespace LibrarySearch {
  public class SearchModule : ServerModule {
   IServerView panel;
   bool registered;
-  public SearchModule():base("LibrarySearch"){UserLog.Write("Module initialized");}
+  public SearchModule():base("Libris"){UserLog.Write("Module initialized");}
   protected override IServerDocument NewDocumentInstance(string kind,string filename){return null;}
   protected override void InitializeCommands(){((CommandLauncher)CommandLauncher).RegisterCommand("ShowSearch",ShowSearch,null);}
-  void EnsurePanelRegistered(){if(registered)return;if(GlobalVars.Client.GetServerViewFromName("LibrarySearch")==null)GlobalVars.Client.AddServerView(CreateServerView("LibrarySearch"));registered=true;}
+  void EnsurePanelRegistered(){if(registered)return;if(GlobalVars.Client.GetServerViewFromName("Libris")==null)GlobalVars.Client.AddServerView(CreateServerView("Libris"));registered=true;}
   public override void ApplicationIdle(){if(registered)return;try{EnsurePanelRegistered();}catch(Exception error){UserLog.Write("Panel registration",error);registered=true;}}
-  void ShowSearch(IServerDocumentView view,StringBuilder parameters){try{EnsurePanelRegistered();GlobalVars.GUIManager.SetPanelVisibleInCurrentForm("LibrarySearch",true);GlobalVars.GUIManager.SetPanelActiveInCurrentForm("LibrarySearch");}catch(Exception error){UserLog.Write("Show panel",error);MessageBox.Show(error.Message,ReleaseInfo.Title);}}
+  void ShowSearch(IServerDocumentView view,StringBuilder parameters){try{EnsurePanelRegistered();GlobalVars.GUIManager.SetPanelVisibleInCurrentForm("Libris",true);GlobalVars.GUIManager.SetPanelActiveInCurrentForm("Libris");}catch(Exception error){UserLog.Write("Show panel",error);MessageBox.Show(error.Message,ReleaseInfo.Title);}}
   public override IServerView CreateServerView(string name){if(panel==null){panel=new SearchPanelView();AddServerView(panel);}return panel;}
  }
- public class SearchPanelView : ServerPanelView {public SearchPanelView():base(new SearchForm(),"LibrarySearch","LibrarySearch") {}}
+ public class SearchPanelView : ServerPanelView {public SearchPanelView():base(new SearchForm(),"Libris","Libris") {}}
  public sealed class SearchForm : ServerPanelForm {
   readonly LibraryPanel panel;
   bool operationPending;
   public SearchForm(){
-   Text="LibrarySearch";Width=380;Height=720;
+   Text="Libris";Width=380;Height=720;
    string system=Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-   panel=new LibraryPanel(Path.Combine(system,"LibrarySearchBeta",ReleaseInfo.Version));panel.PlaceRequested+=PlaceRecord;panel.PlacementContext=CapturePlacementContext;panel.OpenRequested+=OpenLibrary;Controls.Add(panel);
+   panel=new LibraryPanel(Path.Combine(system,"Libris",ReleaseInfo.Version));panel.PlaceRequested+=PlaceRecord;panel.PlacementContext=CapturePlacementContext;panel.OpenRequested+=OpenLibrary;Controls.Add(panel);
   }
   string CapturePlacementContext(string kind){
    var view=GlobalVars.Client.GetCurrentView();var document=view==null?null:view.GetOwnerDocument();string expected=kind=="Symbol"?"SCH":"PCB";

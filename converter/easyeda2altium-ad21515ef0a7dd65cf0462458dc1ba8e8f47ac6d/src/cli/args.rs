@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 )]
 pub struct Args {
     /// One or more LCSC component IDs (e.g. C2040 C25744).
-    #[arg(long = "lcsc_id", num_args = 1.., required_unless_present_any = ["index_request", "search_index", "describe", "merge_libraries"])]
+    #[arg(long = "lcsc_id", num_args = 1.., required_unless_present_any = ["index_request", "search_index", "describe", "merge_libraries", "detect_library_changes", "extract_component", "preview_geometry"])]
     pub lcsc_id: Vec<String>,
 
     /// Offline library folder scan requested by the desktop plugin.
@@ -17,16 +17,28 @@ pub struct Args {
     pub index_request: Option<String>,
 
     /// Search a segmented local catalog entirely offline.
-    #[arg(long = "search-index", conflicts_with_all = ["lcsc_id", "index_request", "describe", "symbol", "footprint", "three_d", "full"])]
+    #[arg(long = "search-index", conflicts_with_all = ["lcsc_id", "index_request", "describe", "preview_geometry", "symbol", "footprint", "three_d", "full"])]
     pub search_index: Option<String>,
 
     /// Merge downloaded pairs offline into one schematic and one PCB library.
-    #[arg(long = "merge-libraries", conflicts_with_all = ["lcsc_id", "index_request", "search_index", "describe", "symbol", "footprint", "three_d", "full", "cad_source"])]
+    #[arg(long = "merge-libraries", conflicts_with_all = ["lcsc_id", "index_request", "search_index", "describe", "preview_geometry", "symbol", "footprint", "three_d", "full", "cad_source"])]
     pub merge_libraries: Option<String>,
+
+    /// Detect component-level edits in a user-modified total library (offline).
+    #[arg(long = "detect-library-changes", conflicts_with_all = ["lcsc_id", "index_request", "search_index", "describe", "preview_geometry", "merge_libraries", "symbol", "footprint", "three_d", "full", "cad_source"])]
+    pub detect_library_changes: Option<String>,
+
+    /// Extract one component pair from a total library (offline).
+    #[arg(long = "extract-component", conflicts_with_all = ["lcsc_id", "index_request", "search_index", "describe", "preview_geometry", "merge_libraries", "detect_library_changes", "symbol", "footprint", "three_d", "full", "cad_source"])]
+    pub extract_component: Option<String>,
 
     /// Fetch only verified supplier description, for background enrichment.
     #[arg(long, conflicts_with_all = ["lcsc_id", "index_request", "symbol", "footprint", "three_d", "full"])]
     pub describe: Option<String>,
+
+    /// Emit preview geometry JSON (symbol/footprint/3D mesh) for one component.
+    #[arg(long = "preview-geometry", conflicts_with_all = ["lcsc_id", "index_request", "search_index", "merge_libraries", "detect_library_changes", "extract_component", "describe", "symbol", "footprint", "three_d", "full"])]
+    pub preview_geometry: Option<String>,
 
     /// Emit symbol library (.SchLib).
     #[arg(long)]

@@ -51,8 +51,8 @@ class PanelRenderingTests {
    var view=Get(panel,"modelResults");int requested=0;
    Set(view,"SizedSearchProvider",new Func<string,int,CancellationToken,int,ModelSearchPage>((q,p,t,count)=>{requested=count;return new ModelSearchPage{Page=p,PageSize=count,Total=100,Items=Enumerable.Range(0,count).Select(i=>new ModelCandidate{Code="C"+(p*count+i),Model="IRF3710 "+i,Manufacturer="Infineon",Package="TO-220AB",HasLibrary=true}).ToArray()};}));
    var query=(TextBox)Get(panel,"query");query.Text="IRF3710";Call(panel,"SearchRequested",false,false,null);Wait(()=>!(bool)Get(view,"running"));var rows=(ListView)Get(view,"rows");
-   Check(requested==10,"tall panel keeps the first online request at ten results");
-   Check(rows.Items.Count==10,"first page displays only the requested ten results");
+   Check(requested==20,"tall panel keeps the first online request at twenty results");
+   Check(rows.Items.Count==20,"first page displays only the requested twenty results");
    int stable=requested;form.ClientSize=new Size(280,520);Application.DoEvents();Call(view,"Search","IRF3710",2);Wait(()=>!(bool)Get(view,"running"));Check(requested==stable,"resizing while paging preserves page boundaries");Call(view,"Search","IRF3710",1);Wait(()=>!(bool)Get(view,"running"));Check(requested==stable,"previous page uses the same page size");
    foreach(int width in new[]{360,280,420,220,360}){
     form.ClientSize=new Size(width,900);Application.DoEvents();
@@ -63,7 +63,18 @@ class PanelRenderingTests {
      CheckColumns(rows,"online "+width+"/"+count);
     }
    }
-   form.ClientSize=new Size(360,900);Application.DoEvents();Save(panel,Path.Combine(args[0],"online-fixed-page.png"));form.Close();
+   form.ClientSize=new Size(360,900);Application.DoEvents();Save(panel,Path.Combine(args[0],"online-fixed-page.png"));
+   // ChooseToolbar 强制绘制：OwnerDraw 表头/行判空后不得抛错连环弹窗，
+   // 且从筛选入口进入时返回主界面（不回设置页）。
+   var chooseToolbar=panel.GetType().GetMethod("ChooseToolbar",BindingFlags.Instance|BindingFlags.NonPublic,null,new[]{typeof(bool)},null);
+   chooseToolbar.Invoke(panel,new object[]{false});Application.DoEvents();
+   var pageHost=(Control)Get(panel,"pageHost");
+   Check((bool)pageHost.GetType().GetProperty("HasPage").GetValue(pageHost,null),"toolbar page opens from filter entry");
+   pageHost.Invalidate(true);pageHost.Update();Application.DoEvents();
+   Save(pageHost,Path.Combine(args[0],"toolbar-page.png"));
+   Call(pageHost,"ClosePage");Application.DoEvents();
+   Check(!(bool)pageHost.GetType().GetProperty("HasPage").GetValue(pageHost,null),"closing toolbar page returns to main panel");
+   form.Close();
   }
   Console.WriteLine(checks+" rendering and paging checks passed");return 0;
  }catch(Exception e){Console.Error.WriteLine(e);return 1;}}

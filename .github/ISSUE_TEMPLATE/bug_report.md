@@ -6,7 +6,7 @@ labels: bug
 ---
 
 **版本**
-- LibrarySearch：
+- Libris：
 - Altium Designer 完整版本：
 - Windows：
 

@@ -1,0 +1,303 @@
+/* 预览区样式：布局与类名源自 LCSC Workbench（ufuksimsek/lcsc-workbench，MIT）
+   panel/ui/panel.css 的 #cad-preview 一节，删去列表/详情/筛选部分。
+
+   配色走语义化变量，由 LibrarySearchPreview.setTheme() 按「背景色 +
+   强调色」派生后写入 :root（派生算法见 preview.js 的 deriveTheme）。
+   缺省值 = 石墨定版（背景 #1E1E20、淡香槟黄强调 #E6D29B，与宿主
+   一致），脚本未执行时也能看。外壳只用黑白灰，颜色只留图面
+   （符号红线、封装层色、焊盘编号、交叉探测高亮）。
+   字号三档：标题 12 / 正文 11 / 标注 10；圆角统一 4px。 */
+:root {
+  /* 语义化主题变量（派生自 background + accent） */
+  --background: #1e1e20;
+  --surface: #242426;
+  --surface-secondary: #2a2a2c;
+  --surface-hover: #2f2f31;
+  --border: #333335;
+  --row-line: #2a2a2c;
+  --text-primary: #ecece8;
+  --text-secondary: #a3a3a0;
+  --text-tertiary: #737370;
+  --accent: #e6d29b;
+  --accent-hover: #efe0ba;
+  --accent-selected: #2c2c2e;
+  --primary: #e6d29b;
+  --on-primary: #1e1e20;
+
+  /* 图面网格纸：符号/封装直接落在连续网格上，整格铺满、无内嵌
+     矩形块（local.34 恢复 Workbench 原样底色）。符号墨线是深红/蓝，
+     纸面纯白；封装层色为黑底设计，纸面近黑 #050607。
+     3D 底色与深灰面板同族（--surface），不再浅灰硬接边。 */
+  --drawing-symbol: #ffffff;
+  --drawing-board: #050607;
+  --drawing-model: #242426;
+
+  /* 尺寸标注层（叠加在 2D 图上，功能色保留） */
+  --dimension: #ffd166;
+  --dimension-text: #ffe9a8;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  font: 11px/1.4 "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  background: var(--background);
+  overflow: hidden;
+}
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+button.icon { min-height: 20px; min-width: 20px; padding: 0 4px; font-size: 12px; border-radius: 4px; }
+button.icon:hover:not(:disabled) { background: var(--surface-hover); }
+button.icon:disabled { opacity: 0.4; cursor: default; }
+button:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+#cad-preview {
+  height: 100vh;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  background: var(--background);
+}
+/* chrome 精简：标题栏只留标题 + C 编号 + 状态，一条发丝线分隔。 */
+.cad-heading {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 4px 8px; background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.cad-heading strong { font-size: 12px; font-weight: 600; }
+.cad-heading > div { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#cad-code {
+  padding-left: 8px; color: var(--text-tertiary); font-size: 10px;
+  font-family: Consolas, "Microsoft YaHei UI", monospace;
+}
+#cad-status { color: var(--text-secondary); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* 两格之间 8px 分隔条（local.13 恢复中间分隔），比例存
+   --split（百分比，25%–75%），默认对半。
+   注意必须带单位：minmax(0, 0.5) 是非法轨道尺寸，整条声明会被丢弃。
+   local.17：去掉细线，只留中央三点抓手，悬停/拖动变大变强调色。 */
+.cad-drawings {
+  display: grid;
+  grid-template-columns: minmax(0, var(--split, 50%)) 8px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+}
+.cad-splitter {
+  position: relative; cursor: col-resize; touch-action: none;
+  background: var(--background); border: 0; padding: 0;
+}
+.cad-splitter::before {
+  /* local.34 中点圆晕：居中 7px 正圆（8px 分隔内不裁边），
+     与宿主小抓手淡色圆同口径；常态 surface-hover，
+     悬停/拖动转 accent 低 alpha。 */
+  position: absolute; left: 50%; top: 50%; width: 7px; height: 7px;
+  transform: translate(-50%, -50%); content: "";
+  border-radius: 50%; background: var(--surface-hover);
+}
+.cad-splitter:hover::before,
+.cad-splitter:focus-visible::before,
+.cad-splitter.is-dragging::before {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.cad-splitter::after {
+  /* 中央三点抓手（无细线）：常态 3px 弱色点，间距 7px */
+  position: absolute; left: 50%; top: 50%; width: 3px; height: 17px;
+  transform: translate(-50%, -50%); content: "";
+  background-image: radial-gradient(circle, var(--text-tertiary) 1.5px, transparent 1.6px);
+  background-size: 3px 7px; background-repeat: repeat-y; background-position: center;
+}
+.cad-splitter:hover::after,
+.cad-splitter:focus-visible::after,
+.cad-splitter.is-dragging::after {
+  /* local.34 悬停/拖动与宿主小抓手同步：点径 4.5px、间距 11px，
+     变强调色（总高 2*11+4.5=26.5px）。 */
+  width: 4.5px; height: 26.5px;
+  background-image: radial-gradient(circle, var(--accent) 2.25px, transparent 2.35px);
+  background-size: 4.5px 11px;
+}
+.cad-splitter:focus-visible { outline: none; }
+body.is-splitting { user-select: none; cursor: col-resize; }
+.cad-drawings figure {
+  min-width: 0; min-height: 0; margin: 0;
+  display: grid; gap: 4px; grid-template-rows: auto minmax(0, 1fr);
+  padding: 4px 8px 8px;
+}
+.cad-drawings figcaption { font-size: 11px; color: var(--text-secondary); }
+.cad-caption { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.cad-caption > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cad-part-nav {
+  display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto;
+  font-size: 10px; font-variant-numeric: tabular-nums;
+  padding: 1px 2px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface); color: var(--text-secondary);
+}
+.cad-part-nav[hidden] { display: none; }
+.cad-unit-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; min-width: 18px; min-height: 18px;
+  padding: 0; border-radius: 999px; color: var(--text-secondary);
+}
+.cad-unit-btn svg { width: 12px; height: 12px; display: block; }
+.cad-unit-btn:hover:not(:disabled) { background: var(--surface-hover); color: var(--accent); }
+.cad-unit-btn:disabled { opacity: 0.35; }
+#cad-symbol-part { padding: 0 2px; white-space: nowrap; }
+
+.cad-symbol-stage, .cad-footprint-stage {
+  position: relative; min-width: 0; min-height: 0; display: grid;
+  grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+}
+/* 图面外框统一：符号/封装/3D 三格同边框、同 4px 圆角。 */
+.cad-image, #cad-model {
+  position: relative; min-height: 0; min-width: 0; width: 100%; height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+/* 网格纸底色铺满整格；SVG 本身透明，网格层在下、图面在上，
+   网格在符号/封装之下连续可见，不被整幅背景 rect 盖住。 */
+.cad-image { background: var(--drawing-symbol); }
+.cad-image.board-image { background: var(--drawing-board); }
+.cad-image.is-disabled { cursor: default; }
+.cad-svg { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; display: block; background: transparent; }
+.cad-svg[hidden] { display: none; }
+.stage-status {
+  position: absolute; inset: 0; margin: 0; padding: 8px;
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  color: #5c5c5a; font-size: 11px; pointer-events: none;
+}
+.board-image .stage-status { color: var(--text-secondary); }
+.stage-status[hidden] { display: none; }
+
+.zoomable-stage { touch-action: none; user-select: none; cursor: zoom-in; outline: none; }
+.zoomable-stage:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.zoomable-stage.is-disabled { cursor: default; }
+.zoomable-stage.is-zoomed { cursor: grab; }
+.zoomable-stage.is-pin-hover { cursor: pointer; }
+.zoomable-stage.is-dragging { cursor: grabbing; }
+
+/* 网格层铺满整格（inset 0），含空状态；尺寸/相位由 preview.js
+   按当前缩放与原点写 backgroundSize/Position，下面的缺省值只在
+   首次 fit 前生效。主/次两级线，颜色取中性灰，不带蓝。 */
+.cad-grid-layer {
+  position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  background-size: 50px 50px, 50px 50px, 10px 10px, 10px 10px;
+}
+.cad-grid-layer[hidden] { display: none; }
+.cad-grid-light {
+  background-image:
+    linear-gradient(to right, rgba(28, 28, 30, 0.14) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(28, 28, 30, 0.14) 1px, transparent 1px),
+    linear-gradient(to right, rgba(28, 28, 30, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(28, 28, 30, 0.06) 1px, transparent 1px);
+}
+.cad-grid-dark {
+  background-image:
+    linear-gradient(to right, rgba(242, 242, 240, 0.13) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(242, 242, 240, 0.13) 1px, transparent 1px),
+    linear-gradient(to right, rgba(242, 242, 240, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(242, 242, 240, 0.055) 1px, transparent 1px);
+}
+
+/* 尺寸标注层：叠加在 2D 封装图上，不占独立视图。 */
+.cad-dimension-layer {
+  position: absolute; inset: 0; z-index: 2;
+  width: 100%; height: 100%; pointer-events: none; overflow: hidden;
+}
+.cad-dimension-layer[hidden] { display: none; }
+.cad-dimension-layer .dim-line {
+  stroke: var(--dimension); stroke-width: 1; vector-effect: non-scaling-stroke;
+}
+.cad-dimension-layer .dim-ext {
+  stroke: var(--dimension); stroke-width: 1; vector-effect: non-scaling-stroke;
+  stroke-dasharray: 3 2; opacity: 0.75;
+}
+.cad-dimension-layer .dim-arrow { fill: var(--dimension); stroke: none; }
+/* 字号与描边宽度由 buildDimensionSvg 按当前缩放写成表现属性（世界单位），
+   这里不能设 font-size/stroke-width，否则 CSS 规则会盖掉属性、缩放时字就跑了。 */
+.cad-dimension-layer .dim-text {
+  fill: var(--dimension-text); font-weight: 600;
+  font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  paint-order: stroke; stroke: rgba(5, 6, 7, 0.86); stroke-linejoin: round;
+}
+
+/* 图内标注（提示/尺寸/状态）：统一深灰小签，10px、4px 圆角、无描边无阴影，
+   两格同款，不再按图面底色分深浅两套。 */
+.cad-2d-hint, .cad-2d-metrics, #cad-model-status {
+  position: absolute; bottom: 4px; z-index: 2;
+  padding: 1px 6px; font-size: 10px; font-variant-numeric: tabular-nums;
+  border-radius: 4px; pointer-events: none;
+  color: var(--text-secondary); background: var(--surface); opacity: 0.92; white-space: nowrap;
+}
+.cad-2d-hint { left: 4px; }
+.cad-2d-metrics { right: 4px; max-width: calc(100% - 125px); overflow: hidden; text-overflow: ellipsis; }
+.cad-2d-hint[hidden], .cad-2d-metrics[hidden] { display: none; }
+@media (max-width: 560px) {
+  .cad-2d-hint { display: none; }
+  .cad-2d-metrics { max-width: calc(100% - 8px); }
+}
+@media (max-width: 260px) { #cad-code { display: none; } }
+
+.cad-pin-tip {
+  position: absolute; left: 4px; top: 4px; z-index: 3;
+  padding: 1px 6px; font-size: 10px; font-weight: 600; border-radius: 4px;
+  background: var(--surface); color: var(--text-primary);
+  border: 1px solid var(--border);
+  pointer-events: none; max-width: calc(100% - 88px);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cad-pin-tip.locked { color: #fbbf24; border-color: rgba(251, 191, 36, 0.78); }
+.cad-pin-tip[hidden] { display: none; }
+
+/* 面板右上角控件：尺寸标注（2D）与 3D 相关按钮（3D 时才出现）共用一套外观。 */
+.cad-3d-controls {
+  position: absolute; top: 4px; right: 4px; z-index: 3;
+  display: flex; gap: 4px; align-items: center;
+}
+.cad-3d-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  min-height: 20px; padding: 1px 6px;
+  font-size: 11px; border-radius: 4px;
+  background: var(--surface); color: var(--text-primary);
+  border: 1px solid var(--border);
+}
+.cad-3d-btn:hover:not(:disabled) { background: var(--surface-hover); }
+.cad-3d-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+.cad-3d-btn[aria-pressed="true"] {
+  background: var(--accent-selected); border-color: var(--accent); color: var(--text-primary);
+}
+.cad-3d-btn[hidden] { display: none; }
+.cad-exposure input { width: 90px; accent-color: var(--accent); }
+.cad-exposure span { min-width: 28px; text-align: right; font-variant-numeric: tabular-nums; }
+.cad-3d-spinner {
+  width: 9px; height: 9px; border-radius: 50%;
+  border: 1.8px solid var(--border); border-top-color: var(--accent);
+  animation: ls-spin 0.75s linear infinite; flex: 0 0 auto;
+}
+.cad-3d-ready-check { color: var(--text-primary); font-size: 11px; line-height: 1; font-weight: 700; }
+.cad-3d-unavail-mark { color: var(--text-tertiary); font-size: 10px; line-height: 1; }
+@keyframes ls-spin { to { transform: rotate(360deg); } }
+
+/* 3D 格与深灰面板同族底色；画布本身的 scene.background 在
+   preview3d/viewer.mjs，preview.js 已把主题背景经 options.background
+   传过去，viewer 读该选项后画布底色即与此处一致。 */
+#cad-model { background: var(--drawing-model); }
+#cad-model[hidden] { display: none; }
+#cad-viewport { width: 100%; height: 100%; position: relative; min-width: 0; min-height: 0; background: var(--drawing-model); }
+#cad-viewport canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+#cad-model-status {
+  left: 4px; margin: 0;
+  max-width: calc(100% - 8px); overflow: hidden; text-overflow: ellipsis;
+}
+#cad-model-status:empty { display: none; }
+
+/* SVG 图面：交叉探测高亮（hover 青、锁定琥珀，同 Workbench，功能色保留） */
+.pin .pin-hit, .pad .pad-hit { pointer-events: all; }
+.pin text, .pad text { pointer-events: none; }
+.pin.is-hl .pin-line { stroke: #00b7d4; }
+.pin.is-hl-locked .pin-line { stroke: #f59e0b; }
+.pin.is-hl text { fill: #0284c7; font-weight: 700; }
+.pin.is-hl-locked text { fill: #b45309; font-weight: 700; }
+.pad.is-hl .pad-body { stroke: #00e5ff; stroke-width: 0.12; }
+.pad.is-hl-locked .pad-body { stroke: #ffb300; stroke-width: 0.12; }
+.hl-overlay { pointer-events: none; }
+.hl-overlay .hl-hover { stroke: #00b7d4; fill: none; }
+.hl-overlay .hl-locked { stroke: #f59e0b; fill: none; }

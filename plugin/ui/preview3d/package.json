@@ -1,0 +1,1 @@
+{"dependencies":{"esbuild":"0.28.2","three":"0.187.0"},"description":"LibrarySearch 3D 预览打包（Three.js + viewer.mjs → viewer.js），版本同 LCSC Workbench","name":"librarysearch-preview3d","private":true}

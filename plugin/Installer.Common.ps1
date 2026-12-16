@@ -34,7 +34,7 @@ function Get-LibrarySearchRelease {
   Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -Global -Force -ErrorAction Stop
  }
  $release=Import-PowerShellDataFile -LiteralPath (Join-Path $script:LibrarySearchPackageRoot 'Release.psd1')
- if($release.Version -notmatch '^\d+\.\d+\.\d+(?:-[a-z0-9.]+)?$' -or $release.Architecture -ne 'x64'){throw 'Invalid LibrarySearch release metadata'}
+ if($release.Version -notmatch '^\d+\.\d+\.\d+(?:-[a-z0-9.]+)?$' -or $release.Architecture -ne 'x64'){throw 'Invalid Libris release metadata'}
  if($release.RuntimeRevision -cnotmatch '^[a-z0-9]+$'){throw 'Invalid runtime revision'}
  return $release
 }
@@ -147,7 +147,7 @@ function Get-LibrarySearchHostManifest {
  $core=Resolve-LibrarySearchPayloadPath $manifest.CorePath
  if(!(Test-Path -LiteralPath $core) -or (Get-FileHash -LiteralPath $core).Hash -ne $manifest.CoreSHA256){throw 'Shared core is missing or changed; rebuild all hosts'}
  $coreSources=@($manifest.CoreSources)
- $expectedCoreSources=@('src\LibraryStore.cs','src\UnifiedLibrary.cs','src\HostLibraryRefresh.cs','src\PortableJson.cs','src\LibraryPanel.cs','src\ResultScrollBar.cs','src\Diagnostics.cs','src\ModelSearch.cs','src\InlineSearch.cs','src\SettingsPage.cs','src\PanelPages.cs','src\Updates.cs')
+ $expectedCoreSources=@('src\LibraryStore.cs','src\UnifiedLibrary.cs','src\HostLibraryRefresh.cs','src\PortableJson.cs','src\LibraryPanel.cs','src\ResultScrollBar.cs','src\Diagnostics.cs','src\ModelSearch.cs','src\PreviewPane.cs','src\WebPreviewPane.cs','src\InlineSearch.cs','src\SettingsPage.cs','src\PanelPages.cs','src\Updates.cs','src\UiTheme.cs','src\ThemePage.cs','src\ToolbarLayout.cs','src\ToolbarPage.cs','src\PartStatus.cs','src\PanelLayout.cs')
  if($coreSources.Count -ne $expectedCoreSources.Count -or @($coreSources.Path | Sort-Object -Unique).Count -ne $expectedCoreSources.Count){throw 'Shared source metadata is incomplete'}
  foreach($entry in $coreSources){
   if($entry.Path -notin $expectedCoreSources){throw 'Invalid shared source path'}
@@ -167,7 +167,7 @@ function Get-LibrarySearchHostManifest {
   $hostVersion=$release.Version
   if($manifest.SchemaVersion -eq 2){if($target.HostComponentVersion -cne $binding){throw 'Unexpected frozen adapter version'};$hostVersion=$target.HostComponentVersion}
   $expectedDll='hosts\'+$suffix+'\LibrarySearch-'+$hostVersion+'-'+$suffix+'.dll'
-  $expectedIns='hosts\'+$suffix+'\LibrarySearch.ins'
+  $expectedIns='hosts\'+$suffix+'\Libris.ins'
   if($target.Dll -cne $expectedDll -or $target.Registration -cne $expectedIns){throw 'Host payload paths do not match AD major'}
   $selectedCore=$manifest
   if($runtime -ne 'netfx48'){
@@ -193,7 +193,7 @@ function Get-LibrarySearchHostManifest {
   if(!(Test-Path -LiteralPath $hostSource) -or (Get-FileHash -LiteralPath $hostSource).Hash -ne $target.HostSourceSHA256){throw ('AD'+$major+' source changed since compilation')}
   $registration=Get-Content -Raw -Encoding UTF8 -LiteralPath (Resolve-LibrarySearchPayloadPath $target.Registration)
   $dllName=[IO.Path]::GetFileName($target.Dll)
-  if($registration -notmatch "(?m)^\s*EditorName\s*=\s*'LibrarySearch'\s*$" -or $registration -notmatch ("(?m)^\s*EditorExePath\s*=\s*'"+[regex]::Escape($dllName)+"'\s*$")){throw 'Registration does not identify the selected host DLL'}
+  if($registration -notmatch "(?m)^\s*EditorName\s*=\s*'Libris'\s*$" -or $registration -notmatch ("(?m)^\s*EditorExePath\s*=\s*'"+[regex]::Escape($dllName)+"'\s*$")){throw 'Registration does not identify the selected host DLL'}
  }
  return $manifest
 }
@@ -211,7 +211,7 @@ function Get-LibrarySearchSystem([string]$Requested,[switch]$NoDialog,[switch]$R
  if($RequirePayload){$manifest=Get-LibrarySearchHostManifest}
  if($Requested){$info=Get-LibrarySearchAdInfo $Requested;if($RequirePayload){$null=Select-LibrarySearchHost $info $manifest};return $info.System}
  $candidates=New-Object 'System.Collections.Generic.List[string]'
- foreach($base in @($env:ProgramFiles,${env:ProgramFiles(x86)},'D:\Program Files')){
+ foreach($base in @($env:ProgramFiles,${env:ProgramFiles(x86)},'D:\Program Files','D:\AppData','C:\AppData')){
   if(!$base -or !(Test-Path -LiteralPath $base -PathType Container)){continue}
   $folder=Join-Path $base 'Altium'
   if(Test-Path -LiteralPath $folder -PathType Container){
@@ -229,9 +229,10 @@ function Get-LibrarySearchSystem([string]$Requested,[switch]$NoDialog,[switch]$R
  })
  if($choices.Count -eq 1){return $choices[0]}
  if($NoDialog){throw '未唯一定位目标 AD，请使用 -AltiumSystem 指定其 System 目录。'}
+ Write-Host ('自动查找未唯一定位 AD（候选 '+$choices.Count+' 个），请在弹窗中选择 X2.exe…') -ForegroundColor Yellow
  Add-Type -AssemblyName System.Windows.Forms
  $dialog=New-Object System.Windows.Forms.OpenFileDialog
- $dialog.Title='请选择要安装或卸载 LibrarySearch 的 Altium Designer X2.exe';$dialog.Filter='Altium Designer (X2.exe)|X2.exe'
+ $dialog.Title='请选择要安装或卸载 Libris的 Altium Designer X2.exe';$dialog.Filter='Altium Designer (X2.exe)|X2.exe'
  try{
   if($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK){throw '已取消 AD 目录选择。'}
   $info=Get-LibrarySearchAdInfo (Join-Path (Split-Path $dialog.FileName -Parent) 'System')
@@ -250,6 +251,7 @@ function Assert-LibrarySearchPayload {
  }
  $entries=Get-Content -Raw -Encoding UTF8 -LiteralPath $manifestPath | ConvertFrom-Json
  $entries=@($entries)
+ foreach($entry in $entries){$entry.Path=([string]$entry.Path).Replace('/','\')}
  if($entries.Count -lt 5){throw '安装包校验清单不完整。'}
  $seen=@{}
  foreach($entry in $entries){
@@ -258,7 +260,7 @@ function Assert-LibrarySearchPayload {
   if(!(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-FileHash -LiteralPath $file).Hash -ne $entry.SHA256){throw ('安装包文件缺失或校验失败：'+$entry.Path)}
  }
  $hosts=Get-LibrarySearchHostManifest
- $required=@('Release.psd1','hosts\targets.json','online\bin\easyeda2altium.exe','online\bin\footprint-repair.exe','docs\使用指南.html',$hosts.CorePath)
+ $required=@('Release.psd1','hosts\targets.json','online\bin\easyeda2altium.exe','online\bin\footprint-repair.exe','docs\使用指南.html','ui\index.html','online\bin\webview2\WebView2Loader.dll','online\bin\webview2\net462\Microsoft.Web.WebView2.Core.dll','online\bin\webview2\net462\Microsoft.Web.WebView2.WinForms.dll','online\bin\webview2\netcore\Microsoft.Web.WebView2.Core.dll','online\bin\webview2\netcore\Microsoft.Web.WebView2.WinForms.dll',$hosts.CorePath)
  foreach($hostTarget in $hosts.Targets){$required+=$hostTarget.Dll;$required+=$hostTarget.Registration;$required+=$hostTarget.HostSource}
  foreach($runtimeCore in $hosts.RuntimeCores){$required+=$runtimeCore.CorePath}
  foreach($entry in $hosts.CoreSources){$required+=$entry.Path}
@@ -269,7 +271,7 @@ function Assert-LibrarySearchRuntime($Info){
  if($Info.ManagedRuntime -eq 'netfx48'){
   $release=Get-LibrarySearchRelease
   $runtime=Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name Release -ErrorAction SilentlyContinue
-  if(!$runtime -or $runtime.Release -lt $release.RequiredFrameworkRelease){throw '此 AD 对应的 LibrarySearch 需要 Microsoft .NET Framework 4.8。'}
+  if(!$runtime -or $runtime.Release -lt $release.RequiredFrameworkRelease){throw '此 AD 对应的 Libris需要 Microsoft .NET Framework 4.8。'}
  }
  # Modern Altium hosts provide their own .NET runtime. SDKs are build tools only.
 }
@@ -286,7 +288,22 @@ function Initialize-LibrarySearchInstalledBinary([string]$Path,[string]$Expected
  if((Get-FileHash -LiteralPath $Path).Hash -ne $ExpectedSHA256){throw ('安装文件内容发生变化：'+$Path)}
 }
 function Start-LibrarySearchElevated([string]$Script,[string]$System){
- $arguments=@('-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',('"'+$Script+'"'),'-AltiumSystem',('"'+$System+'"'))
- $process=Start-Process -FilePath (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
- return $process.ExitCode
+ # Elevated child runs hidden; capture its output to a log and replay it in
+ # this window so failures are never silent.
+ $log=Join-Path $env:TEMP ('librarysearch-install-'+[Guid]::NewGuid().ToString('N')+'.log')
+ $q=[char]39; $inner='$code=0; try { & '+$q+$Script.Replace("'","''")+$q+' -AltiumSystem '+$q+$System.Replace("'","''")+$q+' *> '+$q+$log.Replace("'","''")+$q+'; if($LASTEXITCODE){$code=$LASTEXITCODE} } catch { $code=1 }; exit $code'
+ $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
+ $arguments=@('-NoProfile','-STA','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded)
+ try{
+  $process=Start-Process -FilePath (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+ }catch{throw ('无法启动管理员安装进程：'+$_.Exception.Message)}
+ if(Test-Path -LiteralPath $log){
+  $output=Get-Content -Raw -LiteralPath $log -ErrorAction SilentlyContinue
+  if($output){Write-Host $output.TrimEnd()}
+  Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+ }
+ $exitCode=$process.ExitCode
+ if($exitCode -eq 0 -and $output -match '安装未完成'){$exitCode=1}
+ if($exitCode -ne 0){Write-Host ('管理员安装进程退出码：'+$exitCode) -ForegroundColor Red}
+ return $exitCode
 }

@@ -13,6 +13,17 @@ pub struct Appearance {
     pub background: String,
     pub body_fill: String,
     pub border_color: String,
+    /// local.53 pin line color split from border; old profiles
+    /// without it fall back to the shared border color.
+    #[serde(default)]
+    pub pin_color: Option<String>,
+    /// local.56 graphic-class colors (resistor/capacitor/diode/
+    /// transistor graphics), separate from chip body border/fill;
+    /// old profiles without them default to AD blue #0000FF.
+    #[serde(default)]
+    pub graphic_border_color: Option<String>,
+    #[serde(default)]
+    pub graphic_fill_color: Option<String>,
     pub text_color: String,
     pub pin_number_color: String,
     pub accent_color: String,
@@ -49,6 +60,9 @@ impl Appearance {
             return Err(Error::InvalidArg("invalid appearance profile".into()));
         }
         for value in [&profile.body_fill, &profile.border_color, &profile.text_color, &profile.pin_number_color, &profile.accent_color] { color(value)?; }
+        if let Some(pin) = &profile.pin_color { color(pin)?; }
+        if let Some(value) = &profile.graphic_border_color { color(value)?; }
+        if let Some(value) = &profile.graphic_fill_color { color(value)?; }
         Ok(profile)
     }
 
@@ -73,6 +87,7 @@ impl Appearance {
     pub fn apply(&self, library: &mut Library, source: &EeSymbol, comp: &mut Component) -> Result<()> {
         if self.mode == "Classic" { return Ok(()); }
         let border = color(&self.border_color)?;
+        let pin_line = match &self.pin_color { Some(value) => color(value)?, None => border };
         let fill = color(&self.body_fill)?;
         let text = color(&self.text_color)?;
         let number = color(&self.pin_number_color)?;
@@ -94,7 +109,7 @@ impl Appearance {
         comp.color = border;
         comp.area_color = fill;
         for pin in &mut comp.pins {
-            pin.color = border;
+            pin.color = pin_line;
             pin.name_font_mode = 2;
             pin.designator_font_mode = 2;
             pin.name_custom_font_id = name_font;
@@ -104,10 +119,31 @@ impl Appearance {
             if self.mode=="Custom" && self.hide_duplicate_pin_names && pin.name.as_ref().zip(pin.designator.as_ref())
                 .is_some_and(|(name, id)| name.trim() == id.trim()) { pin.show_name = false; }
         }
+        // local.56 (Sato): custom BorderColor/BodyFill govern the
+        // chip body only (fill_color is the classic body marker).
+        // Non-body graphics (resistor/capacitor outline, arrow/
+        // diode, internal lines) use the graphic-class border/fill colors
+        // (default AD blue), never recolored by body border/fill and never
+        // unfilled by FillBody.
+        let body_fill = super::symbol::ALTIUM_BODY_FILL_BGR;
+        let graphic_border = match &self.graphic_border_color {
+            Some(value) => color(value)?,
+            None => super::symbol::AD_GRAPHIC_BLUE_BGR,
+        };
+        let graphic_fill = match &self.graphic_fill_color {
+            Some(value) => color(value)?,
+            None => super::symbol::AD_GRAPHIC_BLUE_BGR,
+        };
         for rectangle in &mut comp.rectangles {
-            rectangle.color = border; rectangle.fill_color = fill;
+            if rectangle.fill_color == body_fill {
+                rectangle.color = border;
+                rectangle.fill_color = fill;
+                rectangle.is_filled = rectangle.is_filled && self.fill_body;
+            } else {
+                rectangle.color = graphic_border;
+                rectangle.fill_color = graphic_fill;
+            }
             rectangle.line_width = Coord::from_mils(width);
-            rectangle.is_filled = rectangle.is_filled && self.fill_body;
         }
         if self.rounded_corners && !passive {
             let mut straight = Vec::new();
@@ -123,7 +159,7 @@ impl Appearance {
                         || (pin.location.y - rectangle.corner2.y).to_mils().abs() <= radius.to_mils();
                     near_x && near_y
                 });
-                if radius < Coord::from_mils(10.0) || near_corner { straight.push(rectangle); continue; }
+                if radius < Coord::from_mils(10.0) || near_corner || rectangle.fill_color != fill || rectangle.color != border { straight.push(rectangle); continue; }
                 comp.rounded_rectangles.push(RoundedRectangle {
                     corner1: rectangle.corner1, corner2: rectangle.corner2,
                     corner_radius_x: radius, corner_radius_y: radius, line_width: native_width,
@@ -133,10 +169,26 @@ impl Appearance {
             }
             comp.rectangles = straight;
         }
-        for polygon in &mut comp.polygons { polygon.color=border; polygon.fill_color=fill; polygon.line_width=native_width; polygon.is_filled &= self.fill_body; }
-        for line in &mut comp.polylines { line.color=border; line.line_width=native_width; }
-        for arc in &mut comp.arcs { arc.color=border; arc.line_width=native_width; }
-        for ellipse in &mut comp.ellipses { ellipse.color=border; ellipse.fill_color=fill; ellipse.line_width=native_width; ellipse.is_filled &= self.fill_body; }
+        for polygon in &mut comp.polygons {
+            if polygon.fill_color == body_fill {
+                polygon.color=border; polygon.fill_color=fill;
+                polygon.is_filled &= self.fill_body;
+            } else {
+                polygon.color=graphic_border; polygon.fill_color=graphic_fill;
+            }
+            polygon.line_width=native_width;
+        }
+        for line in &mut comp.polylines { line.color=graphic_border; line.line_width=native_width; }
+        for arc in &mut comp.arcs { arc.color=graphic_border; arc.line_width=native_width; }
+        for ellipse in &mut comp.ellipses {
+            if ellipse.fill_color == body_fill {
+                ellipse.color=border; ellipse.fill_color=fill;
+                ellipse.is_filled &= self.fill_body;
+            } else {
+                ellipse.color=graphic_border; ellipse.fill_color=graphic_fill;
+            }
+            ellipse.line_width=native_width;
+        }
         for label in &mut comp.labels {
             label.color = if matches!(label.text.trim(), "+" | "-" | "−") { accent } else { text };
             label.font_id = comment_font;

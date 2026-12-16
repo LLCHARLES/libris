@@ -52,9 +52,10 @@ foreach($sdk in $config.Targets){
  if($LASTEXITCODE -ne 0){throw ('AD'+$major+' detection/preflight failed')}
  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $fixture 'Install.ps1') -AltiumSystem $target
  if($LASTEXITCODE -ne 0){throw ('AD'+$major+' installation fixture failed')}
- $state=Get-Content -Raw -LiteralPath (Join-Path $target 'LibrarySearchBeta/install-state.json')|ConvertFrom-Json
+ $state=Get-Content -Raw -LiteralPath (Join-Path $target 'Libris/install-state.json')|ConvertFrom-Json
+ if($testUpgrade -and (Test-Path -LiteralPath (Join-Path $target 'LibrarySearch.ins'))){throw 'Legacy LibrarySearch registration was not removed'}
  if($state.Version -ne $manifest.PluginVersion){throw 'Installed version does not match the release manifest'}
- $reg=Get-Content -Raw -LiteralPath (Join-Path $target 'LibrarySearch.ins')
+ $reg=Get-Content -Raw -LiteralPath (Join-Path $target 'Libris.ins')
  if($state.AdMajor -ne $major -or $reg -notmatch ([regex]::Escape($state.HostDll)) -or $state.HostDll -cne [IO.Path]::GetFileName($hostTarget.Dll)){throw 'Wrong version registered'}
  $expectedHosts=@($state.HostDll)
  if($testUpgrade){$expectedHosts+=$previousState.HostDll}
@@ -75,7 +76,7 @@ foreach($sdk in $config.Targets){
    if((Get-FileHash -LiteralPath (Join-Path $target $item.Key)).Hash -ne $item.Value){throw "Rollback changed $($item.Key)"}
   }
   Write-Host "PASS: AD$major upgraded from $($previousState.Version) to $($state.Version) and restored previous registration, state, host and core"
- }elseif(Test-Path -LiteralPath (Join-Path $target 'LibrarySearch.ins')){throw 'Uninstall fixture retained a new registration'}
+ }elseif(Test-Path -LiteralPath (Join-Path $target 'Libris.ins')){throw 'Uninstall fixture retained a new registration'}
  $passed++;Write-Host ('PASS: AD'+$major+' / '+$info.ManagedRuntime+' executable detection, matching host install, hash and uninstall')
 }
 Write-Host ('RESULT: '+$passed+' SDK targets passed isolated installer integration. Actual AD runtime acceptance remains pending.')

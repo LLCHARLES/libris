@@ -16,8 +16,8 @@ class UnifiedLibraryTests {
  static void Call(string method,params object[] args){try{manager.GetMethod(method,BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,args);}catch(TargetInvocationException e){throw e.InnerException;}}
  static void Ensure(LibraryStore store){Call("Ensure",store,CancellationToken.None,null);}
  static State Status(string folder){return Json.Read<State>(Path.Combine(folder,"state.json"));}
- static string Sch(string folder){return Path.Combine(folder,"LibrarySearch.SchLib");}
- static string Pcb(string folder){return Path.Combine(folder,"LibrarySearch.PcbLib");}
+ static string Sch(string folder){return Path.Combine(folder,"Libris.SchLib");}
+ static string Pcb(string folder){return Path.Combine(folder,"Libris.PcbLib");}
  static string Quote(string value){return "\""+value+"\"";}
  static bool Fails(Action action){try{action();return false;}catch(IOException){return true;}}
  static void Run(string exe,string arguments){using(var p=Process.Start(new ProcessStartInfo(exe,arguments){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true})){var output=p.StandardOutput.ReadToEndAsync();var error=p.StandardError.ReadToEndAsync();if(!p.WaitForExit(30000)){p.Kill();throw new Exception("index fixture timeout");}if(p.ExitCode!=0)throw new Exception(output.Result+error.Result);}}

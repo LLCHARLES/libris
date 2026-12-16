@@ -33,18 +33,18 @@ class UnifiedPathTests {
   string parent=Path.Combine(root,"moved-desktop"),physical=Path.Combine(root,"desktop-physical");Link(parent,physical);string project=Project(Path.Combine(parent,"工程 空格"));
   var files=(ProjectFiles)Call("CopyToProject",record,project);
   Check(File.Exists(files.SymbolPath)&&File.Exists(files.FootprintPath),"project below a migrated Desktop ancestor can prepare both libraries");
-  Check(File.Exists(Path.Combine(physical,"工程 空格","Libraries","LibrarySearch","Unified","LibrarySearch.PcbLib")),"project libraries resolve to the expected physical migrated directory");
+  Check(File.Exists(Path.Combine(physical,"工程 空格","Libraries","Libris","Unified","Libris.PcbLib")),"project libraries resolve to the expected physical migrated directory");
   var repeated=(ProjectFiles)Call("CopyToProject",record,project);Check(repeated.Revision==files.Revision,"repeated preparation through the same migrated path reuses the verified pair");
   string selected=Path.Combine(root,"selected-project"),selectedTarget=Path.Combine(root,"selected-physical");Link(selected,selectedTarget);var direct=(ProjectFiles)Call("CopyToProject",record,Project(selected));Check(File.Exists(direct.SymbolPath)&&File.Exists(direct.FootprintPath),"an explicitly selected project root may itself be a junction");
   string cacheLink=Path.Combine(root,"selected-cache"),cachePhysical=Path.Combine(root,"cache-physical");Link(cacheLink,cachePhysical);var linkedStore=Store(cacheLink,fixture);Call("Ensure",linkedStore,CancellationToken.None,null);var view=(LibraryRecord)Call("ViewRecord",linkedStore.LoadDownloaded()[0]);Check(File.Exists(view.FilePath),"an explicitly selected download root may itself be a junction");
-  foreach(string stage in new[]{"Libraries","LibrarySearch","Unified"}){
+  foreach(string stage in new[]{"Libraries","Libris","Unified"}){
    string directory=Path.Combine(root,"block-"+stage),child=Path.Combine(directory,"Libraries");if(stage!="Libraries")child=Path.Combine(child,"LibrarySearch");if(stage=="Unified")child=Path.Combine(child,"Unified");
    string target=Target("target-"+stage);Link(child,target);string p=Project(directory);
    Check(Blocked(delegate{Call("CopyToProject",record,p);})&&Untouched(target),"plugin-owned "+stage+" junction is blocked without touching its target");
   }
   var owned=Store(Path.Combine(root,"owned-cache"),fixture);string redirected=Target("target-global");Link(Path.Combine(owned.Root,"Unified"),redirected);Check(Blocked(delegate{Call("Ensure",owned,CancellationToken.None,null);})&&Untouched(redirected),"redirecting the download total itself remains blocked");
   string backupTarget=Target("target-backups");Link(Path.Combine(store.Root,"Unified","Backups"),backupTarget);Check(Blocked(delegate{Call("RepairDownloaded",store,CancellationToken.None,null);})&&Untouched(backupTarget),"redirecting the managed backup folder remains blocked");
-  var fileStore=Store(Path.Combine(root,"file-cache"),fixture);string fileTarget=Target("target-file");Link(Path.Combine(fileStore.Root,"Unified","LibrarySearch.PcbLib"),fileTarget);Check(Blocked(delegate{Call("Ensure",fileStore,CancellationToken.None,null);})&&Untouched(fileTarget),"a redirected managed filename is blocked even when File.Exists returns false");
+  var fileStore=Store(Path.Combine(root,"file-cache"),fixture);string fileTarget=Target("target-file");Link(Path.Combine(fileStore.Root,"Unified","Libris.PcbLib"),fileTarget);Check(Blocked(delegate{Call("Ensure",fileStore,CancellationToken.None,null);})&&Untouched(fileTarget),"a redirected managed filename is blocked even when File.Exists returns false");
   Check(originals.All(pair=>File.Exists(pair.Key)&&LibraryStore.Hash(pair.Key)==pair.Value),"all original downloaded libraries and indexes remain unchanged");
   Console.WriteLine("RESULT "+checks+" unified path checks passed");return 0;
  }catch(Exception error){Console.Error.WriteLine(error);return 1;}}

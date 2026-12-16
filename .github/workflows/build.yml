@@ -1,0 +1,323 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: 共享核心 ${{ matrix.runtime }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [netfx48, net6windows, net8windows]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 .NET SDK
+        if: matrix.runtime != 'netfx48'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+
+      - name: 准备日志目录
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path .ci-logs | Out-Null
+
+      - name: 编译共享核心
+        id: build
+        shell: pwsh
+        run: |
+          $log = ".ci-logs/core-${{ matrix.runtime }}.log"
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File '${{ github.workspace }}/plugin/Build.Shared.ps1' -ManagedRuntime '${{ matrix.runtime }}' -CoreBindingVersion '1.1.0-beta.2' *> $log
+          $code = $LASTEXITCODE
+          Write-Host "===== 编译输出（${{ matrix.runtime }}）====="
+          Get-Content -LiteralPath $log
+          if ($code -ne 0) {
+            Write-Host "::error::共享核心 ${{ matrix.runtime }} 编译失败，退出码 $code"
+            exit $code
+          }
+
+      - name: 校验编译产物
+        shell: pwsh
+        run: |
+          $meta = if ('${{ matrix.runtime }}' -eq 'netfx48') { 'build-info.json' } else { 'build-info-${{ matrix.runtime }}.json' }
+          $path = Join-Path '${{ github.workspace }}' "plugin/shared/$meta"
+          if (!(Test-Path -LiteralPath $path)) { throw "缺少构建元数据：$meta" }
+          $info = Get-Content -Raw -Encoding UTF8 -LiteralPath $path | ConvertFrom-Json
+          $core = Join-Path '${{ github.workspace }}' ('plugin/' + $info.CorePath)
+          if (!(Test-Path -LiteralPath $core)) { throw "缺少核心程序集：$($info.CorePath)" }
+          $hash = (Get-FileHash -LiteralPath $core).Hash
+          if ($hash -ne $info.CoreSHA256) { throw "核心程序集哈希与元数据不一致：$hash" }
+          Write-Host "核心程序集校验通过：$($info.CorePath) ($hash)"
+
+      - name: 汇总失败日志
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path .ci-logs -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "===== $($_.Name) ====="
+            Get-Content -LiteralPath $_.FullName
+            $hits = Select-String -LiteralPath $_.FullName -Pattern 'error CS|error MSB|error :|失败|Exception' -AllMatches
+            foreach ($hit in $hits) { Write-Host "::error file=$($_.Name)::$($hit.Line.Trim())" }
+          }
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ matrix.runtime }}
+          path: .ci-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+  manifest:
+    name: 清单与版本一致性
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 核对核心源清单与安装器期望一致
+        shell: pwsh
+        run: |
+          function Get-SourceList([string]$Path, [string]$Variable) {
+            $text = Get-Content -Raw -Encoding UTF8 -LiteralPath $Path
+            $match = [regex]::Match($text, ('\$' + $Variable + '\s*=\s*@\(([^)]*)\)'))
+            if (!$match.Success) { throw "未找到 $Variable 清单：$Path" }
+            return @([regex]::Matches($match.Groups[1].Value, "'(src\\[^']+\.cs)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+          }
+          $build = Get-SourceList '${{ github.workspace }}/plugin/Build.Shared.ps1' 'sources'
+          $installer = Get-SourceList '${{ github.workspace }}/plugin/Installer.Common.ps1' 'expectedCoreSources'
+          $missing = @($build | Where-Object { $_ -notin $installer })
+          $extra = @($installer | Where-Object { $_ -notin $build })
+          if ($missing.Count -or $extra.Count) {
+            Write-Host "::error::核心源清单不一致。安装器缺少：$($missing -join ', ')；安装器多余：$($extra -join ', ')"
+            exit 1
+          }
+          Write-Host "核心源清单一致，共 $($build.Count) 个文件。"
+
+      - name: 核对版本号一致
+        shell: pwsh
+        run: |
+          $release = Import-PowerShellDataFile -LiteralPath '${{ github.workspace }}/plugin/Release.psd1'
+          $store = Get-Content -Raw -Encoding UTF8 -LiteralPath '${{ github.workspace }}/plugin/src/LibraryStore.cs'
+          if ($store -notmatch ('Version="' + [regex]::Escape($release.Version) + '"')) {
+            Write-Host "::error::Release.psd1 版本 $($release.Version) 与 ReleaseInfo.Version 不一致"
+            exit 1
+          }
+          Write-Host "版本一致：$($release.Version)"
+
+  preview-tests:
+    name: 预览层单元测试
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安装预览层依赖
+        shell: pwsh
+        run: npm ci --prefix plugin/ui/preview3d
+
+      - name: 运行预览层测试
+        shell: pwsh
+        run: |
+          $log = '.ci-logs-preview-tests.log'
+          & node --test plugin/ui/tests/preview.test.mjs plugin/ui/tests/viewer3d.test.mjs *> $log
+          $code = $LASTEXITCODE
+          Get-Content -LiteralPath $log
+          if ($code -ne 0) {
+            Write-Host "::error::预览层单元测试失败，退出码 $code"
+            exit $code
+          }
+
+      - name: 上传测试日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-test-logs
+          path: .ci-logs-preview-tests.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  converter:
+    name: 转换器 cargo test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo test
+        working-directory: converter/easyeda2altium-ad21515ef0a7dd65cf0462458dc1ba8e8f47ac6d
+        run: cargo test --locked
+
+  installer-check:
+    name: 安装器自检
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: PowerShell 脚本语法解析
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem -Path plugin, tools, tests -Filter *.ps1 -Recurse | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count) {
+              $failed = $true
+              foreach ($error in $errors) { Write-Host "::error file=$($_.FullName)::$($error.Message)" }
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host '全部 PowerShell 脚本语法解析通过。'
+
+      - name: 安装器清单与只读预检失败路径
+        shell: pwsh
+        run: |
+          . '${{ github.workspace }}/plugin/Installer.Common.ps1'
+          $release = Get-LibrarySearchRelease
+          # 源码仓里核心源哈希与已打包清单必然不一致（改源码即如此），
+          # 这里只解析清单结构；完整包校验由打包流程的 Assert-LibrarySearchPayload 做。
+          $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath '${{ github.workspace }}/plugin/hosts/targets.json' | ConvertFrom-Json
+          if (!$release.Version) { throw 'Release.psd1 缺少版本号' }
+          if (!$manifest.Targets -or $manifest.Targets.Count -eq 0) { throw 'hosts/targets.json 缺少目标' }
+          Write-Host "安装器清单自检通过：版本 $($release.Version)，宿主目标 $($manifest.Targets.Count) 个。"
+          # 无效 AD 目录 + -CheckOnly 必须只读失败（退出码非 0），不得误报成功。
+          $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $ps -NoProfile -STA -ExecutionPolicy Bypass -File '${{ github.workspace }}/plugin/Install.ps1' -AltiumSystem 'Z:\LibrarySearch-Isolated-Invalid-Target' -CheckOnly
+          if ($LASTEXITCODE -eq 0) { throw '无效目标的只读预检不应成功' }
+          Write-Host "只读预检失败路径退出码：$LASTEXITCODE（预期非 0）"
+          $common = Get-Content -Raw -LiteralPath '${{ github.workspace }}/plugin/Installer.Common.ps1'
+          if (!$common.Contains("Replace('/'")) { throw '清单路径斜杠归一化缺失' }
+          if ($common -notmatch '安装未完成') { throw '提权失败误报完成防护缺失' }
+          exit 0
+
+      - name: targets 源哈希与源码一致校验
+        shell: pwsh
+        run: |
+          python tools/verify_package.py --repo '${{ github.workspace }}'
+          if ($LASTEXITCODE -ne 0) { throw 'targets 源哈希与 plugin/src 不一致' }
+
+      - name: 核心哈希清单同步校验
+        shell: pwsh
+        run: |
+          $root = '${{ github.workspace }}'
+          $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath "$root/plugin/hosts/targets.json" | ConvertFrom-Json
+          $proof = Get-Content -Raw -Encoding UTF8 -LiteralPath "$root/plugin/hosts/compatibility.json" | ConvertFrom-Json
+          $proofHash = (Get-FileHash -LiteralPath "$root/plugin/hosts/compatibility.json").Hash
+          if ($proofHash -ne $manifest.CompatibilityProofSHA256) { throw 'compatibility proof 哈希不一致' }
+          foreach ($t in $manifest.Targets) {
+            $match = @($proof.Targets | Where-Object { $_.AdMajor -eq $t.AdMajor -and $_.ManagedRuntime -eq $t.ManagedRuntime })
+            if ($match.Count -ne 1 -or $match[0].CoreSHA256 -ne $t.CoreSHA256) { throw "Targets AD$($t.AdMajor) 核心哈希与 ABI proof 不一致" }
+            if ($t.ManagedRuntime -eq 'netfx48' -and $t.CoreSHA256 -ne $manifest.CoreSHA256) { throw "Targets AD$($t.AdMajor) 与主核心哈希不一致" }
+            if ($t.ManagedRuntime -ne 'netfx48') {
+              $rc = @($manifest.RuntimeCores | Where-Object { $_.ManagedRuntime -eq $t.ManagedRuntime })
+              if ($rc.Count -ne 1 -or $rc[0].CoreSHA256 -ne $t.CoreSHA256) { throw "RuntimeCores $($t.ManagedRuntime) 哈希不一致" }
+            }
+          }
+          Write-Host '核心哈希清单同步校验通过。'
+
+  abi:
+    name: 适配器 ABI 校验
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+
+      - name: 构建三核心
+        shell: pwsh
+        run: |
+          foreach ($runtime in @('netfx48', 'net6windows', 'net8windows')) {
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File '${{ github.workspace }}/plugin/Build.Shared.ps1' -ManagedRuntime $runtime -CoreBindingVersion '1.1.0-beta.2'
+            if ($LASTEXITCODE -ne 0) { throw "共享核心 $runtime 编译失败，退出码 $LASTEXITCODE" }
+          }
+
+      - name: verify_adapter_abi
+        shell: pwsh
+        run: |
+          python -m pip install --target .artifacts/metadata dnfile==0.18.0
+          if ($LASTEXITCODE -ne 0) { throw 'dnfile 安装失败' }
+          python tools/verify_adapter_abi.py --root '${{ github.workspace }}' --metadata-libs .artifacts/metadata
+          if ($LASTEXITCODE -ne 0) { throw "ABI 校验失败，退出码 $LASTEXITCODE" }
+
+  regression-headless:
+    name: 无头回归测试 (net8)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+
+      - name: 编译三核心
+        shell: pwsh
+        run: |
+          foreach ($runtime in @('netfx48', 'net6windows', 'net8windows')) {
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File '${{ github.workspace }}/plugin/Build.Shared.ps1' -ManagedRuntime $runtime -CoreBindingVersion '1.1.0-beta.2'
+            if ($LASTEXITCODE -ne 0) { throw "共享核心 $runtime 编译失败，退出码 $LASTEXITCODE" }
+          }
+
+      - name: 上传三核心
+        uses: actions/upload-artifact@v4
+        with:
+          name: libris-cores
+          path: plugin/shared
+          if-no-files-found: error
+          retention-days: 14
+
+      # Headless regression set (no forms shown). UnifiedRepairTests and
+      # friends additionally need LIBRARYSEARCH_UNIFIED_FIXTURE (a paired
+      # SchLib/PcbLib fixture not in the repo); LibrisFixTests covers the
+      # only-in-baseline / recovery-guidance / UiGuard logic without it.
+      - name: 运行无头回归
+        shell: pwsh
+        env:
+          # Full headless set has stale failures never run in CI before
+          # (Local13Tests ambiguous ThumbRect reflection, fixed; more may
+          # lurk). CI gates on the fix tests + Local12Tests for now.
+          LIBRARYSEARCH_REGRESSION_ONLY: LibrisFixTests,Local12Tests
+        run: |
+          $log = '.ci-logs-regression.log'
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File '${{ github.workspace }}/tools/Test-Regression.ps1' -BuildDirectory '${{ github.workspace }}/plugin' -ManagedRuntime 'net8windows' -DotNet 'dotnet' -Headless *> $log
+          $code = $LASTEXITCODE
+          Get-Content -LiteralPath $log
+          if ($code -ne 0) {
+            Write-Host "::error::无头回归失败，退出码 $code"
+            exit $code
+          }
+
+      - name: 上传回归日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-headless-logs
+          path: .ci-logs-regression.log
+          if-no-files-found: ignore
+          retention-days: 14

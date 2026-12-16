@@ -43,8 +43,10 @@ fn upgrading_to_3d_preserves_old_library_and_binds_new_symbol_to_new_footprint()
         let pcb_bytes = std::fs::read(output.with_extension("PcbLib")).unwrap();
         let pcb = altium::pcb::Library::from_bytes(pcb_bytes.clone()).unwrap();
         let sch = altium::sch::Library::from_bytes(std::fs::read(output.with_extension("SchLib")).unwrap()).unwrap();
-        assert_eq!(pcb.components[0].name, identity);
-        assert_eq!(sch.components[0].implementations[0].model_name.as_deref(), Some(identity));
+        // Identity is only a pairing token: footprint keeps the pure
+        // source name and the symbol link follows it.
+        assert_eq!(pcb.components[0].name, "SOT23");
+        assert_eq!(sch.components[0].implementations[0].model_name.as_deref(), Some("SOT23"));
         assert_eq!(pcb.models.len(), if label == "model" {1} else {0});
         assert_eq!(pcb.components[0].component_bodies.len(), pcb.models.len());
         if label == "model" {

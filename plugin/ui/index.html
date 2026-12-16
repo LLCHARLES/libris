@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- CSP 同 LCSC Workbench panel/ui/index.html；本页无外链图片、无 WASM，
+       故 img-src 只留 'self'/data:，script-src 不需要 'wasm-unsafe-eval'。
+       注意 style-src 只有 'self'：主题变量必须用 CSSOM（style.setProperty）写入，
+       不能用 style="" 内联属性。 -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; connect-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'">
+  <title>元件预览</title>
+  <link rel="stylesheet" href="preview.css">
+  <script src="preview.js" defer></script>
+</head>
+<body>
+  <!-- 预览区布局源自 LCSC Workbench（ufuksimsek/lcsc-workbench，MIT）
+       panel/ui 的 #cad-preview：左原理图、右 PCB 并排，3D 与 PCB 同格切换。
+       列表与中文商品介绍仍在宿主 WinForms，本页只做预览区。
+       两格之间的 #cad-splitter 可拖拽，比例持久化在 localStorage。 -->
+  <section id="cad-preview" aria-labelledby="cad-title">
+    <header class="cad-heading">
+      <div><strong id="cad-title">元件预览</strong><span id="cad-code"></span></div>
+      <span id="cad-status" role="status"></span>
+    </header>
+    <div id="cad-drawings" class="cad-drawings">
+      <figure>
+        <figcaption class="cad-caption">
+          <span id="cad-symbol-caption">原理图</span>
+          <!-- 多单元器件切换：仅单元数 > 1 时显示（preview.js 控制 hidden） -->
+          <span id="cad-symbol-nav" class="cad-part-nav" hidden title="多单元器件：切换查看各单元符号">
+            <button id="cad-symbol-prev" class="icon cad-unit-btn" type="button" aria-label="上一个单元" title="上一个单元">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 L5 8 L10 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <span id="cad-symbol-part" title="当前单元 / 单元总数"></span>
+            <button id="cad-symbol-next" class="icon cad-unit-btn" type="button" aria-label="下一个单元" title="下一个单元">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3 L11 8 L6 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </span>
+        </figcaption>
+        <div class="cad-symbol-stage">
+          <div id="cad-symbol" class="cad-image zoomable-stage is-disabled" tabindex="0"
+               aria-label="原理图预览。悬停或点击引脚与封装交叉探测，滚轮缩放，拖动平移，双击复位。">
+            <div id="cad-symbol-grid" class="cad-grid-layer cad-grid-light" aria-hidden="true"></div>
+            <svg id="cad-symbol-svg" class="cad-svg" aria-hidden="true" hidden></svg>
+            <p id="cad-symbol-status" class="stage-status">选择元件后显示预览</p>
+          </div>
+          <span id="cad-symbol-pin-tip" class="cad-pin-tip" hidden></span>
+          <span id="cad-sym-hint" class="cad-2d-hint" hidden>滚轮缩放 · 拖动平移 · 双击复位</span>
+          <span id="cad-sym-metrics" class="cad-2d-metrics" hidden></span>
+        </div>
+      </figure>
+      <button id="cad-splitter" class="cad-splitter" type="button"
+              aria-label="调整原理图与 PCB 封装的宽度比例"
+              aria-orientation="vertical" aria-valuemin="15" aria-valuemax="85" aria-valuenow="50"></button>
+      <figure>
+        <figcaption class="cad-caption"><span id="cad-footprint-caption">PCB 封装</span></figcaption>
+        <div class="cad-footprint-stage">
+          <div id="cad-footprint" class="cad-image board-image zoomable-stage is-disabled" tabindex="0"
+               aria-label="PCB 封装预览。悬停或点击焊盘与原理图交叉探测，滚轮缩放，拖动平移，双击复位，点击空白处切换 3D。">
+            <div id="cad-footprint-grid" class="cad-grid-layer cad-grid-dark" aria-hidden="true"></div>
+            <svg id="cad-footprint-svg" class="cad-svg" aria-hidden="true" hidden></svg>
+            <svg id="cad-fp-dims" class="cad-dimension-layer" aria-hidden="true" hidden></svg>
+            <p id="cad-footprint-status" class="stage-status">选择元件后显示预览</p>
+          </div>
+          <div id="cad-model" hidden>
+            <div id="cad-viewport"></div>
+            <p id="cad-model-status" role="status"></p>
+          </div>
+          <span id="cad-footprint-pin-tip" class="cad-pin-tip" hidden></span>
+          <span id="cad-fp-hint" class="cad-2d-hint" hidden>滚轮缩放 · 拖动平移 · 双击复位 · 点击空白切 3D</span>
+          <span id="cad-fp-metrics" class="cad-2d-metrics" hidden></span>
+          <div class="cad-3d-controls">
+            <!-- 尺寸标注只在 2D 出现；透明度与 3D 切换只在 3D 出现（同 Workbench sync3dControlButtons）。 -->
+            <button id="cad-dimension-toggle" class="cad-3d-btn" type="button" aria-pressed="false"
+                    title="在 2D 封装图上叠加外形与焊盘尺寸标注（快捷键 D）" hidden>尺寸</button>
+            <button id="cad-board-opacity" class="cad-3d-btn" type="button"
+                    title="3D PCB 板透明度循环 100%/45%/0%（快捷键 P）" hidden>PCB 100%</button>
+            <button id="cad-component-opacity" class="cad-3d-btn" type="button"
+                    title="3D 器件透明度循环 100%/45%/0%（快捷键 C）" hidden>器件 100%</button>
+            <label id="cad-exposure-wrap" class="cad-3d-btn cad-exposure" hidden
+                    title="3D 曝光（测试用，调好把数值告诉我）">曝光
+              <input id="cad-exposure" type="range" min="0.2" max="2" step="0.05" value="1">
+              <span id="cad-exposure-value">1.00</span>
+            </label>
+            <button id="cad-view-3d" class="cad-3d-btn" type="button" aria-pressed="false"
+                    title="切换 3D 预览（快捷键 3；回 2D 按 2 或点击空白处）" disabled>3D</button>
+          </div>
+        </div>
+      </figure>
+    </div>
+  </section>
+</body>
+</html>

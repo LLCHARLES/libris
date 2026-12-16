@@ -1,6 +1,7 @@
 pub mod appearance;
 pub mod footprint;
 pub mod model3d;
+pub mod naming;
 pub mod step_logo;
 pub mod symbol;
 

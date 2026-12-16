@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -37,10 +37,11 @@ namespace LibrarySearch.Serialization {
 
 namespace LibrarySearch {
  public static class ReleaseInfo {
-  public const string Version="1.1.9";
-  public const string RuntimeFolder=Version+"-pcb3";
-  public const string Title="LibrarySearch";
-  public const string Acquisition="source-pin-width-slot-path-9-clean-3d";
+  public const string Version="0.1.0";
+  public const string DisplayVersion="0.1";
+  public const string RuntimeFolder=Version+"-pcb5";
+  public const string Title="Libris";
+  public const string Acquisition="source-pin-width-slot-path-18-filledfirst";
   public const string Format="ad-appearance-step-4";
   public const string StepFormat="ad-body-pin-curves-text-step-3";
   public const string PreviousFormat="ad-body-pin-curves-text-2";
@@ -48,14 +49,62 @@ namespace LibrarySearch {
   public static int AdMajor {get;private set;}
   static ReleaseInfo(){HostTarget="独立预览（未加载 AD 宿主）";}
   public static void ConfigureHost(string target){var match=Regex.Match(target??"",@"\AAD([0-9]+)(?:\s|\z)");int major;AdMajor=match.Success&&int.TryParse(match.Groups[1].Value,out major)?major:0;HostTarget=target;}
-  public static string ProfileRoot {get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LibrarySearch");}}
-  public static string DefaultLibraryRoot {get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),"LibrarySearch");}}
+  public static string ProfileRoot {get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Libris");}}
+  public static string DefaultLibraryRoot {get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),"Libris");}}
+ }
+ /* local.54 转换器错误分类：C89855 数据解析失败曾被误报成网络
+    问题（Sato 日志：网络正常拿到数据、转换器 shape parse 拒绝，
+    界面却说检查网络）。按转换器 stderr 的错误前缀分类：解析/
+    数据类给准确提示，真网络类才提网络，未知类不妄断。 */
+ internal static class ConverterFailure {
+  internal static bool IsDataError(string log){
+   if(string.IsNullOrEmpty(log))return false;
+   if(log.IndexOf("EasyEDA shape parse:",StringComparison.Ordinal)>=0)return true;
+   if(log.IndexOf("JSON error:",StringComparison.Ordinal)>=0)return true;
+   if(log.IndexOf("conversion:",StringComparison.Ordinal)>=0)return true;
+   if(log.IndexOf("altium error:",StringComparison.Ordinal)>=0)return true;
+   /* EasyEDA API 类多为数据/身份不一致；下载状态与来源不可用
+      是网络/服务问题，不算数据错误。 */
+   if(log.IndexOf("EasyEDA API:",StringComparison.Ordinal)>=0
+    &&log.IndexOf("STEP download status",StringComparison.Ordinal)<0
+    &&log.IndexOf("official CAD unavailable",StringComparison.Ordinal)<0)return true;
+   return false;
+  }
+  internal static bool IsNetworkError(string log){
+   if(string.IsNullOrEmpty(log))return false;
+   return log.IndexOf("HTTP error:",StringComparison.Ordinal)>=0
+    ||log.IndexOf("official CAD unavailable",StringComparison.Ordinal)>=0
+    ||log.IndexOf("STEP download status",StringComparison.Ordinal)>=0;
+  }
+  internal static string PreviewMessage(string log){
+   if(IsDataError(log))return "预览失败：器件数据解析失败（不是网络问题）。详情可通过“设置 → 导出反馈”查看。";
+   if(IsNetworkError(log))return "预览获取失败，请检查网络后重试。";
+   return "预览失败。详情可通过“设置 → 导出反馈”查看。";
+  }
+  internal static string FetchMessage(string log){
+   if(IsDataError(log))return "获取失败：器件数据解析失败（不是网络问题）；详情可通过“设置 → 导出反馈”查看。";
+   if(IsNetworkError(log))return "在线获取失败，请检查 C 编号和网络；详情可通过“设置 → 导出反馈”查看。";
+   return "在线获取失败；详情可通过“设置 → 导出反馈”查看。";
+  }
  }
  public sealed class SymbolAppearance {
   public string Mode {get;set;}
   public string Background {get;set;}
   public string BodyFill {get;set;}
   public string BorderColor {get;set;}
+  /* local.53 边框与引脚分开设置：PinColor 为引脚线色，
+     BorderColor 只管主体边框。旧 settings.json
+     无此字段时反序列化为 null（构造器不给默认值，免得
+     盖掉迁移判据），Effective 把旧共用色同时赋给两项。 */
+  public string PinColor {get;set;}
+  /* local.56 图形类颜色（Sato：芯片主体与电阻/电容/
+     二极管/三极管图形两类分别自定义边框/填充）：
+     GraphicBorderColor/GraphicFillColor 管非主体图形，
+     默认 AD 蓝 #0000FF；BorderColor/BodyFill 只管芯片
+     主体。旧 settings.json 无此字段时为 null，Effective
+     迁移为默认 AD 蓝，不继承主体色。 */
+  public string GraphicBorderColor {get;set;}
+  public string GraphicFillColor {get;set;}
   public string TextColor {get;set;}
   public string PinNumberColor {get;set;}
   public string AccentColor {get;set;}
@@ -70,19 +119,26 @@ namespace LibrarySearch {
   public bool HideDuplicatePinNames {get;set;}
   public bool ShowComment {get;set;}
   public string Label {get{return Mode=="Classic"?"经典 AD":Mode=="Custom"?"自定义":"现代浅色";}}
-  public SymbolAppearance(){Mode="Modern";Background="#FFFFFF";BodyFill="#EBF2FA";BorderColor="#333333";TextColor="#333333";PinNumberColor="#666666";AccentColor="#9B3030";FontFamily="Arial";PinNameSize=8;PinNumberSize=7;LabelSize=9;LineWidth=1;CornerRadius=20;FillBody=true;RoundedCorners=true;HideDuplicatePinNames=false;ShowComment=false;}
+  public SymbolAppearance(){Mode="Modern";Background="#FFFFFF";BodyFill="#EBF2FA";BorderColor="#333333";GraphicBorderColor="#0000FF";GraphicFillColor="#0000FF";TextColor="#333333";PinNumberColor="#666666";AccentColor="#9B3030";FontFamily="Arial";PinNameSize=8;PinNumberSize=7;LabelSize=9;LineWidth=1;CornerRadius=20;FillBody=true;RoundedCorners=true;HideDuplicatePinNames=false;ShowComment=false;}
   public SymbolAppearance Copy(){return (SymbolAppearance)MemberwiseClone();}
-  public static SymbolAppearance Classic(){return new SymbolAppearance{Mode="Classic",BodyFill="#FFFFB0",BorderColor="#800000",TextColor="#000080",PinNumberColor="#000000",FontFamily="Times New Roman",PinNameSize=10,PinNumberSize=10,LabelSize=10,LineWidth=0,RoundedCorners=false,HideDuplicatePinNames=false,ShowComment=true};}
+  public static SymbolAppearance Classic(){return new SymbolAppearance{Mode="Classic",BodyFill="#FFFFB0",BorderColor="#800000",PinColor="#800000",GraphicBorderColor="#0000FF",GraphicFillColor="#0000FF",TextColor="#000080",PinNumberColor="#000000",FontFamily="Times New Roman",PinNameSize=10,PinNumberSize=10,LabelSize=10,LineWidth=0,RoundedCorners=false,HideDuplicatePinNames=false,ShowComment=true};}
   public static SymbolAppearance Effective(SymbolAppearance source){
    if(source==null)return Classic();
-   if(source.Mode=="Modern")return new SymbolAppearance();
+   if(source.Mode=="Modern"){var modern=new SymbolAppearance();
+    modern.PinColor=modern.BorderColor;return modern;}
    if(source.Mode=="Classic")return Classic();
    var result=source.Copy();if(result.Mode!="Custom")throw new IOException("符号外观模式无效。");
-   foreach(string value in new[]{result.Background,result.BodyFill,result.BorderColor,result.TextColor,result.PinNumberColor,result.AccentColor})if(value==null||!Regex.IsMatch(value,"^#[0-9a-fA-F]{6}$"))throw new IOException("颜色请使用 #RRGGBB 格式。");
+   /* local.53 旧设置迁移：无 PinColor（旧版边框与引脚
+      共用 BorderColor）时引脚色继承共用色，不丢色。 */
+   if(string.IsNullOrWhiteSpace(result.PinColor))result.PinColor=result.BorderColor;
+   /* local.56 旧设置迁移：无图形色时默认 AD 蓝。 */
+   if(string.IsNullOrWhiteSpace(result.GraphicBorderColor))result.GraphicBorderColor="#0000FF";
+   if(string.IsNullOrWhiteSpace(result.GraphicFillColor))result.GraphicFillColor="#0000FF";
+   foreach(string value in new[]{result.Background,result.BodyFill,result.BorderColor,result.PinColor,result.GraphicBorderColor,result.GraphicFillColor,result.TextColor,result.PinNumberColor,result.AccentColor})if(value==null||!Regex.IsMatch(value,"^#[0-9a-fA-F]{6}$"))throw new IOException("颜色请使用 #RRGGBB 格式。");
    if(result.Background!="#FFFFFF"&&result.Background!="#F8F9FA")throw new IOException("预览底色请选择白色或浅灰。");
    if(string.IsNullOrWhiteSpace(result.FontFamily)||result.FontFamily.Length>80||result.FontFamily.Any(c=>char.IsControl(c)||c=='|'))throw new IOException("字体名称无效。");
    if(new[]{result.PinNameSize,result.PinNumberSize,result.LabelSize}.Any(n=>n<5||n>14)||result.LineWidth<0||result.LineWidth>2||result.CornerRadius<10||result.CornerRadius>50)throw new IOException("外观尺寸超出允许范围。");
-   result.BodyFill=result.BodyFill.ToUpperInvariant();result.BorderColor=result.BorderColor.ToUpperInvariant();result.TextColor=result.TextColor.ToUpperInvariant();result.PinNumberColor=result.PinNumberColor.ToUpperInvariant();result.AccentColor=result.AccentColor.ToUpperInvariant();result.FontFamily=result.FontFamily.Trim();return result;
+   result.BodyFill=result.BodyFill.ToUpperInvariant();result.BorderColor=result.BorderColor.ToUpperInvariant();result.PinColor=result.PinColor.ToUpperInvariant();result.GraphicBorderColor=result.GraphicBorderColor.ToUpperInvariant();result.GraphicFillColor=result.GraphicFillColor.ToUpperInvariant();result.TextColor=result.TextColor.ToUpperInvariant();result.PinNumberColor=result.PinNumberColor.ToUpperInvariant();result.AccentColor=result.AccentColor.ToUpperInvariant();result.FontFamily=result.FontFamily.Trim();return result;
   }
   public string Key(){using(var hash=SHA256.Create()){return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(this)))).Replace("-","").ToLowerInvariant();}}
  }
@@ -90,13 +146,47 @@ namespace LibrarySearch {
  public sealed class UserSettings {
   public int UsageNoticeVersion {get;set;}
   public bool Download3dByDefault {get;set;}
+  public bool AutoAdoptEdits {get;set;}
   public SymbolAppearance Appearance {get;set;}
+  public UiTheme Theme {get;set;}
+  public ToolbarLayout Toolbar {get;set;}
+  public PanelLayout Layout {get;set;}
   public string LibraryRoot {get;set;}
   public string LocalIndex {get;set;}
   public string[] LocalLibraryRoots {get;set;}
-  public UserSettings(){Download3dByDefault=true;Appearance=SymbolAppearance.Classic();LibraryRoot=ReleaseInfo.DefaultLibraryRoot;LocalIndex="";LocalLibraryRoots=new string[0];}
+  /* Designator 编辑覆盖值（立创编号 -> 位号前缀），详情页可编辑。 */
+  public Dictionary<string,string> Designators {get;set;}
+  /* 在线搜索历史（最近在前，上限 20）：只记在线源显式提交且
+     ValidateQuery 通过的关键词；旧 settings.json 无此字段时
+     构造默认值空数组，Load 再清洗一遍防手改/损坏数据。 */
+  public string[] SearchHistory {get;set;}
+  public const int SearchHistoryLimit=20;
+  public const int SearchHistoryMaxLength=100;
+  public UserSettings(){Download3dByDefault=true;AutoAdoptEdits=true;Appearance=SymbolAppearance.Classic();Theme=new UiTheme();Toolbar=new ToolbarLayout();Layout=new PanelLayout();LibraryRoot=ReleaseInfo.DefaultLibraryRoot;LocalIndex="";LocalLibraryRoots=new string[0];Designators=new Dictionary<string,string>();SearchHistory=new string[0];}
+  /* 清洗历史：Trim 后丢空、超 100 字符、含控制字符的条目；
+     OrdinalIgnoreCase 去重保留首次出现（即最近一次的写法与
+     位置），截到上限 20。null 输入返回空数组。 */
+  public static string[] NormalizeSearchHistory(IEnumerable<string> values){
+   var result=new List<string>();var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   if(values!=null)foreach(string value in values){
+    if(result.Count>=SearchHistoryLimit)break;
+    if(value==null)continue;
+    string entry=value.Trim();
+    if(entry.Length==0||entry.Length>SearchHistoryMaxLength||entry.Any(char.IsControl))continue;
+    if(seen.Add(entry))result.Add(entry);
+   }
+   return result.ToArray();
+  }
+  /* 新搜索置顶：等价于把 query 放到最前再清洗，去重时保留
+     最新写法；query 本身无效（空/超长/控制字符）时只清洗原
+     历史，不新增。 */
+  public static string[] AddSearchHistory(IEnumerable<string> history,string query){
+   var values=new List<string>{query};
+   if(history!=null)values.AddRange(history);
+   return NormalizeSearchHistory(values);
+  }
   public static UserSettings Load(){
-   try{string path=Path.Combine(ReleaseInfo.ProfileRoot,"settings.json");if(File.Exists(path)){var settings=Json.Read<UserSettings>(path);if(settings!=null&&!string.IsNullOrWhiteSpace(settings.LibraryRoot)&&Path.IsPathRooted(settings.LibraryRoot)){settings.LibraryRoot=Path.GetFullPath(settings.LibraryRoot);try{settings.Appearance=SymbolAppearance.Effective(settings.Appearance);}catch{settings.Appearance=SymbolAppearance.Classic();}if(settings.LocalLibraryRoots==null)settings.LocalLibraryRoots=new string[0];return settings;}}}
+   try{string path=Path.Combine(ReleaseInfo.ProfileRoot,"settings.json");if(File.Exists(path)){var settings=Json.Read<UserSettings>(path);if(settings!=null&&!string.IsNullOrWhiteSpace(settings.LibraryRoot)&&Path.IsPathRooted(settings.LibraryRoot)){settings.LibraryRoot=Path.GetFullPath(settings.LibraryRoot);try{settings.Appearance=SymbolAppearance.Effective(settings.Appearance);}catch{settings.Appearance=SymbolAppearance.Classic();}settings.Theme=UiTheme.Effective(settings.Theme);settings.Toolbar=ToolbarLayout.Effective(settings.Toolbar);settings.Layout=PanelLayout.Effective(settings.Layout);if(settings.LocalLibraryRoots==null)settings.LocalLibraryRoots=new string[0];if(settings.Designators==null)settings.Designators=new Dictionary<string,string>();settings.SearchHistory=NormalizeSearchHistory(settings.SearchHistory);return settings;}}}
    catch(Exception error){UserLog.Write("Settings load",error);}
    return new UserSettings();
   }
@@ -113,7 +203,7 @@ namespace LibrarySearch {
  public static class UserLog {
   static readonly object Gate=new object();
   public static string Folder {get{return Path.Combine(ReleaseInfo.ProfileRoot,"Logs");}}
-  public static void Write(string message){try{lock(Gate){Directory.CreateDirectory(Folder);File.AppendAllText(Path.Combine(Folder,"librarysearch-"+DateTime.Now.ToString("yyyyMMdd")+".log"),DateTime.Now.ToString("o")+" ["+ReleaseInfo.Version+"] "+message+Environment.NewLine,Encoding.UTF8);}}catch{}}
+  public static void Write(string message){try{lock(Gate){Directory.CreateDirectory(Folder);File.AppendAllText(Path.Combine(Folder,"libris-"+DateTime.Now.ToString("yyyyMMdd")+".log"),DateTime.Now.ToString("o")+" ["+ReleaseInfo.Version+"] "+message+Environment.NewLine,Encoding.UTF8);}}catch{}}
   public static void Write(string stage,Exception error){Write(stage+": "+error);}
  }
  public sealed class ComponentMetadata {
@@ -156,6 +246,12 @@ namespace LibrarySearch {
    var placed=(LibraryRecord)MemberwiseClone();
    placed.Name=name;placed.UseProjectPart=true;return placed;
   }
+  // Actual merged library name (same-name disambiguation); placement still
+  // goes through the project total, unlike ForProjectPart.
+  internal LibraryRecord ForActualName(string name){
+   var placed=(LibraryRecord)MemberwiseClone();
+   placed.Name=name;placed.UseProjectPart=false;return placed;
+  }
   public string Name;
   public string Kind;
   public string FilePath;
@@ -196,6 +292,8 @@ namespace LibrarySearch {
  }
  public sealed class ProjectFiles {
   internal string PlacementName;
+  internal string ActualName;
+  internal string[] AutoAdoptedCodes;
   public string SymbolPath;
   public string FootprintPath;
   public string Revision;
@@ -431,7 +529,7 @@ namespace LibrarySearch {
     var package=new LibraryPackage{DescriptionRefreshRequired=refresh,AcquisitionVersion=ReleaseInfo.Acquisition,DescriptionVersion=metadata.DescriptionVersion,DescriptionSource=metadata.DescriptionSource,PinGeometryVersion="svg-line-1",Description=CleanDescription(metadata.Description),PackageName=CleanDescription(metadata.PackageName),ManufacturerPart=CleanDescription(metadata.ManufacturerPart),Appearance=style,AppearanceKey=styleKey,Model3dStatus=model.Groups[1].Value,Format=ReleaseInfo.Format,Code=code,SymbolName=symbolName,FootprintName=footprintName,RelativeFolder=Path.Combine("Components",code,revision),SymbolHash=Hash(output+".SchLib"),FootprintHash=Hash(output+".PcbLib"),DownloadedUtc=DateTime.UtcNow.ToString("o"),Release=ReleaseInfo.Version,Warning=log.IndexOf("warning:",StringComparison.OrdinalIgnoreCase)>=0?"部分图形暂不支持，请先查看来源库并核对引脚和外形。":""};
     package.SourceFootprintName=CleanDescription(metadata.SourceFootprintName);
     package.FootprintContentHash=content.Groups[1].Value;
-    File.WriteAllText(Path.Combine(run,"SOURCE.txt"),"嘉立创EDA/EasyEDA官方库 (JLCEDA/EasyEDA Official Library)\r\nhttps://lceda.cn/\r\nhttps://easyeda.com/\r\n"+code+"\r\nLibrarySearch "+ReleaseInfo.Version+"\r\n符号外观："+style.Label+"。\r\n符号与封装；"+package.Model3dLabel+"。STEP 嵌入 PcbLib，随封装库复制。\r\n",Encoding.UTF8);
+    File.WriteAllText(Path.Combine(run,"SOURCE.txt"),"嘉立创EDA/EasyEDA官方库 (JLCEDA/EasyEDA Official Library)\r\nhttps://lceda.cn/\r\nhttps://easyeda.com/\r\n"+code+"\r\nLibris \u00b7 \u62fe\u5143 v"+ReleaseInfo.DisplayVersion+"\r\n符号外观："+style.Label+"。\r\n符号与封装；"+package.Model3dLabel+"。STEP 嵌入 PcbLib，随封装库复制。\r\n",Encoding.UTF8);
     File.WriteAllText(Path.Combine(run,"converter.log"),log,Encoding.UTF8);Json.WriteAtomic(Path.Combine(run,"component.json"),package);
     string destination=ContainedPath(root,package.RelativeFolder);Directory.CreateDirectory(Path.GetDirectoryName(destination));Directory.Move(run,destination);
     Directory.CreateDirectory(Path.Combine(root,"Index"));lock(IndexGate){Json.WriteAtomic(IndexPath(code),package);}
@@ -523,7 +621,7 @@ namespace LibrarySearch {
      while(!process.WaitForExit(150)){cancellation.ThrowIfCancellationRequested();if(timer.ElapsedMilliseconds>180000)throw new TimeoutException("获取超过 180 秒，请检查网络后重试。");}
      cancellation.ThrowIfCancellationRequested();string log=stderr.GetAwaiter().GetResult()+stdout.GetAwaiter().GetResult();
      UserLog.Write("Converter "+code+" exit="+process.ExitCode+" elapsed_ms="+timer.ElapsedMilliseconds+Environment.NewLine+log);
-     if(process.ExitCode!=0)throw new IOException("在线获取失败，请检查 C 编号和网络；详情可通过“设置 → 导出反馈”查看。");
+     if(process.ExitCode!=0)throw new IOException(ConverterFailure.FetchMessage(log));
      if(!Regex.IsMatch(log,@"(?m)^\s*source-input: pinned-cad-1\s*$"))throw new IOException("元件处理版本不匹配，请安装完整新版。");
      if(!Regex.IsMatch(log,@"(?m)^\s*footprint-identity: "+Regex.Escape(footprintIdentity)+@"\s*$"))throw new IOException("符号与封装未正确配对，请安装完整新版。");
      string repairLog=RunRepairHelper(helper,"--content-hash --lcsc-id "+code+" --source \""+snapshot+"\" --library \""+output+".PcbLib\"",workingDirectory,cancellation);
@@ -551,14 +649,14 @@ namespace LibrarySearch {
     if(UnifiedLibrary.Enabled)return UnifiedLibrary.CopyToProject(record,projectPath);
    var source=new LibraryStore(record.LibraryRoot);var rows=source.Records(record.Package,true);var package=record.Package;
    string revision=package.SymbolHash.Substring(0,12)+package.FootprintHash.Substring(0,12);
-   string folder=Path.Combine(Path.GetDirectoryName(projectPath),"Libraries","LibrarySearch",package.Code,revision);
+   string folder=Path.Combine(Path.GetDirectoryName(projectPath),"Libraries","Libris",package.Code,revision);
    var result=new ProjectFiles{SymbolPath=Path.Combine(folder,package.Code+".SchLib"),FootprintPath=Path.Combine(folder,package.Code+".PcbLib")};
    if(!Directory.Exists(folder)){
     string staging=folder+"-"+Guid.NewGuid().ToString("N")+".tmp";Directory.CreateDirectory(staging);
     try{
      File.Copy(rows[0].FilePath,Path.Combine(staging,package.Code+".SchLib"));File.Copy(rows[1].FilePath,Path.Combine(staging,package.Code+".PcbLib"));
      File.Copy(Path.Combine(Path.GetDirectoryName(rows[0].FilePath),"SOURCE.txt"),Path.Combine(staging,"SOURCE.txt"));
-     File.WriteAllText(Path.Combine(staging,"README.txt"),"LibrarySearch "+ReleaseInfo.Version+"\r\n"+package.Code+"\r\nSymbol: "+package.SymbolName+"\r\nFootprint: "+package.FootprintName+"\r\n请随工程一起保留此目录。\r\n",Encoding.UTF8);
+     File.WriteAllText(Path.Combine(staging,"README.txt"),"Libris \u00b7 \u62fe\u5143 v"+ReleaseInfo.DisplayVersion+"\r\n"+package.Code+"\r\nSymbol: "+package.SymbolName+"\r\nFootprint: "+package.FootprintName+"\r\n请随工程一起保留此目录。\r\n",Encoding.UTF8);
      try{Directory.Move(staging,folder);}catch(IOException){if(!Directory.Exists(folder))throw;}
     }finally{if(Directory.Exists(staging))Directory.Delete(staging,true);}
    }

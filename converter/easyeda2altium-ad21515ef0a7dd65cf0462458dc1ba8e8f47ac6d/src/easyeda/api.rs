@@ -7,7 +7,15 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 
-const API_ENDPOINT: &str = "https://easyeda.com/api/products/{lcsc_id}/components";
+// China endpoint first (Chinese product data), international as fallback.
+const API_ENDPOINTS: [&str; 2] = [
+    "https://lceda.cn/api/products/{lcsc_id}/components",
+    "https://easyeda.com/api/products/{lcsc_id}/components",
+];
+const SVG_ENDPOINTS: [&str; 2] = [
+    "https://lceda.cn/api/products/{lcsc_id}/svgs",
+    "https://easyeda.com/api/products/{lcsc_id}/svgs",
+];
 const ENDPOINT_3D_OBJ: &str = "https://modules.easyeda.com/3dmodel/{uuid}";
 const ENDPOINT_3D_STEP: &str = "https://modules.easyeda.com/qAxj6KHrDKw4blvCG8QJPs7Y/{uuid}";
 
@@ -140,6 +148,86 @@ impl EasyedaApi {
         result
     }
 
+    /// LCSC product name for a C code (e.g. `厚膜电阻 10kΩ ±1% 100mW`),
+    /// via the same pro.lceda search the panel uses. Source c_para often
+    /// lacks tolerance/voltage; the product name carries them as tokens.
+    /// Only an exact code match is accepted. Cached 24h like CAD data.
+    pub async fn get_product_name(&self, code: &str) -> Option<String> {
+        if let Some(path) = self.cache_path(code, "productname.json") {
+            if self.fresh(&path) {
+                if let Some(text) = self.read_text_cache(&path) {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        if let Some(name) = value.get("Name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+                            return Some(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let url = format!("https://pro.lceda.cn/api/eda/product/search?keyword={code}&type=3&currPage=1&pageSize=5");
+        let response = self.client.get(&url)
+            .timeout(std::time::Duration::from_millis(6000)).send().await.ok()?;
+        if !response.status().is_success() { return None; }
+        let value: Value = serde_json::from_str(&response.text().await.ok()?).ok()?;
+        let name = value.pointer("/result/productList")?.as_array()?.iter()
+            .find(|item| item.get("code").and_then(Value::as_str) == Some(code))?
+            .get("name")?.as_str()?.trim().to_string();
+        if name.is_empty() { return None; }
+        if let Some(path) = self.cache_path(code, "productname.json") {
+            Self::write_text_cache(&path, &serde_json::json!({"Name": name}).to_string());
+        }
+        eprintln!("  product-name: {name}");
+        Some(name)
+    }
+
+    /// Product metadata: LCEDA Pro szlcsc search item for a C code.
+    /// Its `description` is the LCSC parameter string
+    /// (`容值:100nF;精度:±10%;额定电压:50V;温度系数:X7R;`) and its
+    /// `attributes` carry Tolerance/Voltage Rating/Name etc. that c_para
+    /// lacks.
+    /// Exact Supplier Part match only. Cached 24h.
+    pub async fn get_szlcsc_metadata(&self, code: &str) -> Option<(String, Vec<(String, String)>)> {
+        if let Some(path) = self.cache_path(code, "szlcsc.json") {
+            if self.fresh(&path) {
+                if let Some(text) = self.read_text_cache(&path) {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        return Self::parse_szlcsc_metadata(&value, code);
+                    }
+                }
+            }
+        }
+        let url = format!("https://pro.lceda.cn/api/szlcsc/eda/product/list?wd={code}");
+        let response = self.client.get(&url)
+            .header("User-Agent", "Libris/0.1")
+            .timeout(std::time::Duration::from_millis(6000)).send().await.ok()?;
+        if !response.status().is_success() { return None; }
+        let text = response.text().await.ok()?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        let parsed = Self::parse_szlcsc_metadata(&value, code)?;
+        if let Some(path) = self.cache_path(code, "szlcsc.json") {
+            Self::write_text_cache(&path, &text);
+        }
+        eprintln!("  szlcsc-metadata: {}", parsed.0);
+        Some(parsed)
+    }
+
+    fn parse_szlcsc_metadata(value: &Value, code: &str) -> Option<(String, Vec<(String, String)>)> {
+        let item = value.get("result")?.as_array()?.iter().find(|item| {
+            item.pointer("/attributes/Supplier Part").and_then(Value::as_str) == Some(code)
+        })?;
+        let description = item.get("description").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let mut attributes = Vec::new();
+        if let Some(map) = item.get("attributes").and_then(Value::as_object) {
+            for (key, value) in map {
+                if let Some(text) = value.as_str() {
+                    if !text.trim().is_empty() { attributes.push((key.clone(), text.trim().to_string())); }
+                }
+            }
+        }
+        if description.is_empty() && attributes.is_empty() { return None; }
+        Some((description, attributes))
+    }
+
     /// Fetch component CAD data. Returns the `result` field from the API
     /// envelope (after success-check).
     pub async fn get_cad_data(&self, lcsc_id: &str) -> Result<Value> {
@@ -171,13 +259,25 @@ impl EasyedaApi {
             }
         }
 
-        let url = API_ENDPOINT.replace("{lcsc_id}", lcsc_id);
-        let resp = self.client.get(&url).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(Error::Api(format!("status {} for {}", status, url)));
+        let mut text = String::new();
+        let mut last_error = String::new();
+        for endpoint in API_ENDPOINTS {
+            let url = endpoint.replace("{lcsc_id}", lcsc_id);
+            match self.client.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.text().await {
+                        Ok(body) if !body.is_empty() => { text = body; break; }
+                        Ok(_) => last_error = format!("empty body from {url}"),
+                        Err(e) => last_error = format!("{e} for {url}"),
+                    }
+                }
+                Ok(resp) => last_error = format!("status {} for {}", resp.status(), url),
+                Err(e) => last_error = format!("{e} for {url}"),
+            }
         }
-        let text = resp.text().await?;
+        if text.is_empty() {
+            return Err(Error::Api(last_error));
+        }
         if let Some(p) = self.cache_path(lcsc_id, "json") {
             Self::write_text_cache(&p, &text);
         }
@@ -235,18 +335,85 @@ impl EasyedaApi {
         Ok(Some(bytes))
     }
 
+    /// Fetch the official pre-rendered drawings (`/svgs`, the same source
+    /// LCSC Workbench's `drawings()` reads: docType 2/6 symbol, 4
+    /// footprint). Best-effort for preview: any failure returns None and
+    /// the panel falls back to geometry rendering. Cached 24h like CAD.
+    pub async fn get_preview_svgs(&self, code: &str) -> Option<Value> {
+        if let Some(path) = self.cache_path(code, "svgs.json") {
+            if self.fresh(&path) {
+                if let Some(text) = self.read_text_cache(&path) {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        return Some(value);
+                    }
+                }
+            }
+        }
+        for endpoint in SVG_ENDPOINTS {
+            let url = endpoint.replace("{lcsc_id}", code);
+            let response = self.client.get(&url)
+                .header("User-Agent", "LibrarySearch/1.1.9")
+                .timeout(std::time::Duration::from_millis(12000)).send().await;
+            let mut response = match response {
+                Ok(resp) if resp.status().is_success() => resp,
+                _ => continue,
+            };
+            const LIMIT: usize = 4_000_000;
+            if response.content_length().unwrap_or(0) > LIMIT as u64 { continue; }
+            let mut bytes = Vec::new();
+            let mut ok = true;
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if bytes.len() + chunk.len() > LIMIT { ok = false; break; }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(_) => { ok = false; break; }
+                }
+            }
+            if !ok { continue; }
+            let text = match String::from_utf8(bytes) { Ok(t) => t, Err(_) => continue };
+            let value: Value = match serde_json::from_str(&text) { Ok(v) => v, Err(_) => continue };
+            if value.get("result").and_then(Value::as_array).is_none() { continue; }
+            if let Some(path) = self.cache_path(code, "svgs.json") {
+                Self::write_text_cache(&path, &text);
+            }
+            eprintln!("  preview-svgs: {url}");
+            return Some(value);
+        }
+        None
+    }
+
+    /// Fetch raw OBJ text for a 3D-model uuid (preview mesh channel).
+    /// Returns None on any non-success status; callers treat 3D as optional.
     pub async fn get_obj(&self, uuid: &str) -> Result<Option<String>> {
+        let compact: String = uuid.chars().filter(|c| *c != '-').collect();
+        if compact.len() != 32 || !compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Api("invalid 3D model identifier".into()));
+        }
         if let Some(p) = self.cache_path(uuid, "obj") {
             if let Some(t) = self.read_text_cache(&p) {
                 return Ok(Some(t));
             }
         }
         let url = ENDPOINT_3D_OBJ.replace("{uuid}", uuid);
-        let resp = self.client.get(&url).send().await?;
+        let mut resp = self.client.get(&url).send().await?;
         if !resp.status().is_success() {
             return Ok(None);
         }
-        let text = resp.text().await?;
+        const LIMIT: usize = 32 * 1024 * 1024;
+        if resp.content_length().unwrap_or(0) > LIMIT as u64 {
+            return Err(Error::Api("OBJ response exceeds 32 MiB".into()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len() + chunk.len() > LIMIT {
+                return Err(Error::Api("OBJ response exceeds 32 MiB".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         if let Some(p) = self.cache_path(uuid, "obj") {
             Self::write_text_cache(&p, &text);
         }

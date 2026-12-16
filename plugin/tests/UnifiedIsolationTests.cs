@@ -68,7 +68,7 @@ class UnifiedIsolationTests {
   var files=(ProjectFiles)Call("CopyToProject",selected,project);Check(File.Exists(files.SymbolPath)&&File.Exists(files.FootprintPath),"healthy symbol and footprint copy together into an independent project");
   Check(RefetchError(delegate{Call("ViewRecord",invalid);},bad.Code),"opening the affected component requests refetch instead of an absent alias");
   Check(RefetchError(delegate{Call("CopyToProject",invalid,project);},bad.Code),"placing the affected component remains blocked with its own code");
-  string total=Path.Combine(unified,"LibrarySearch.PcbLib"),beforeTotal=LibraryStore.Hash(total),beforeState=LibraryStore.Hash(statePath);
+  string total=Path.Combine(unified,"Libris.PcbLib"),beforeTotal=LibraryStore.Hash(total),beforeState=LibraryStore.Hash(statePath);
   using(var stream=File.Open(goodPcb,FileMode.Append,FileAccess.Write))stream.WriteByte(99);
   Check(RefetchError(delegate{Call("Ensure",store,CancellationToken.None,null);},healthy.Code)&&LibraryStore.Hash(total)==beforeTotal&&LibraryStore.Hash(statePath)==beforeState,"when all sources need refetch the previous total and state remain intact");
   File.Copy(Path.Combine(fixture,"C15127-paired.PcbLib"),goodPcb,true);Call("Ensure",store,CancellationToken.None,null);

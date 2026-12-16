@@ -23,6 +23,18 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(request)=&args.detect_library_changes {
+        let output=args.output.as_deref().ok_or_else(||Error::InvalidArg("--detect-library-changes requires --output".into()))?;
+        crate::override_library::run_detect(Path::new(request),Path::new(output))?;
+        return Ok(());
+    }
+
+    if let Some(request)=&args.extract_component {
+        let output=args.output.as_deref().ok_or_else(||Error::InvalidArg("--extract-component requires --output".into()))?;
+        crate::override_library::run_extract(Path::new(request),Path::new(output))?;
+        return Ok(());
+    }
+
     if let Some(request)=&args.search_index {
         let output=args.output.as_deref().ok_or_else(||Error::InvalidArg("--search-index requires --output".into()))?;
         crate::local_catalog::run_search(Path::new(request),Path::new(output))?;
@@ -42,6 +54,13 @@ pub async fn run() -> Result<()> {
             .with_input_options(None,args.refresh_description);
         let description=api.get_product_description(code).await.unwrap_or_default();
         std::fs::write(output,serde_json::to_vec(&serde_json::json!({"Description":description,"DescriptionVersion":"product-cn-1","DescriptionSource":api.product_description_source(code).unwrap_or_default()}))?)?;
+        return Ok(());
+    }
+    if let Some(code)=&args.preview_geometry {
+        let output=args.output.as_deref().ok_or_else(||Error::InvalidArg("--preview-geometry requires --output".into()))?;
+        let api=EasyedaApi::with_options(args.use_cache,args.cache_dir.as_deref(),args.refresh_source)?
+            .with_input_options(args.cad_source.as_deref(),args.refresh_description);
+        crate::preview::run(code,Path::new(output),&api).await?;
         return Ok(());
     }
     let mut want_symbol = args.symbol;
@@ -99,15 +118,30 @@ pub async fn run() -> Result<()> {
             if args.strip_chinese {
                 strip_chinese_symbol(&mut ee);
             }
-            let mut description=ee.info.description.clone();
+            // Verified product description feeds the symbol description
+            // (parameter-string attributes still win inside convert_symbol);
+            // with neither, convert falls back to brand+model, never empty.
             let mut description_source="https://easyeda.com/".to_string();
-            if let Some(text)=&product_description {description=text.clone();description_source=api.product_description_source(lcsc_id).unwrap_or_default();}
-            else if description.trim().is_empty() {
-                if let Some(tags)=cad.get("tags").and_then(serde_json::Value::as_array) {
-                    let tags:Vec<_>=tags.iter().filter_map(serde_json::Value::as_str).collect();
-                    if !tags.is_empty(){description=format!("分类：{}",tags.join(" / "));}
+            if let Some(text)=&product_description {ee.info.description=text.clone();description_source=api.product_description_source(lcsc_id).unwrap_or_default();}
+            // Passive c_para often has only Value+package and no tolerance/
+            // voltage anywhere; the LCSC product name carries them
+            // (`厚膜电阻 10kΩ ±1% 100mW`). Feed it as the description so the
+            // Comment middle segment parses from real product data.
+            if product_description.is_none() {
+                // Metadata fill: parameter-string description + discrete
+                // attributes (Tolerance/Voltage Rating/...) from the
+                // szlcsc search item; product name only as fallback.
+                if let Some((text,attributes))=api.get_szlcsc_metadata(lcsc_id).await {
+                    if !text.is_empty() {ee.info.description=text;description_source="https://pro.lceda.cn/api/szlcsc/eda/product/list".to_string();}
+                    for (key,value) in attributes {
+                        if !ee.info.attributes.iter().any(|(k,_)|k.eq_ignore_ascii_case(&key)) {ee.info.attributes.push((key,value));}
+                    }
+                }
+                if ee.info.description.trim().is_empty() {
+                    if let Some(name)=api.get_product_name(lcsc_id).await {ee.info.description=name;description_source="https://pro.lceda.cn/".to_string();}
                 }
             }
+            let description=crate::convert::naming::symbol_description(&ee.info);
             let metadata = serde_json::json!({"Description": description.chars().take(4000).collect::<String>(),"DescriptionSource":description_source,"DescriptionVersion":if product_description.is_some(){"product-cn-1"}else{"cad"},
                 "PackageName": ee.info.package, "ManufacturerPart": ee.info.mpn,
                 "SourceFootprintName": cad.pointer("/packageDetail/dataStr/head/c_para/package")
@@ -116,14 +150,24 @@ pub async fn run() -> Result<()> {
             std::fs::write(output.with_extension("metadata.json"), serde_json::to_vec(&metadata)?)?;
             let use_custom_pin_font = args.font.is_some();
             let mut component = convert_symbol(&ee, &custom_fields, use_custom_pin_font);
-            if let Some(identity) = &args.footprint_id {
-                component.implementations.retain(|model| model.model_type.as_deref() != Some("PCBLIB"));
-                component.implementations.push(crate::convert::symbol::make_implementation(identity));
+            if args.footprint_id.is_some() {
+                // Pairing token only: the footprint keeps its pure source
+                // name, so the symbol link must use that name, not the
+                // LS_ identity the plugin passes for pairing validation.
+                let source_footprint = cad.pointer("/packageDetail/dataStr/head/c_para/package")
+                    .and_then(serde_json::Value::as_str).filter(|name| !name.trim().is_empty())
+                    .or_else(|| cad.pointer("/packageDetail/title").and_then(serde_json::Value::as_str))
+                    .map(str::trim).filter(|name| !name.is_empty())
+                    .unwrap_or(ee.info.package.trim());
+                if !source_footprint.is_empty() {
+                    component.implementations.retain(|model| model.model_type.as_deref() != Some("PCBLIB"));
+                    component.implementations.push(crate::convert::symbol::make_implementation(source_footprint));
+                }
             }
             crate::convert::symbol::register_symbol_text_fonts(&mut sch_library, &ee, &mut component, args.font.as_deref());
             if let Some(style) = &appearance { style.apply(&mut sch_library, &ee, &mut component)?; eprintln!("  appearance: applied"); }
+            eprintln!("  symbol: {} ({} pins)", component.name, ee.pins.len());
             sch_library.components.push(component);
-            eprintln!("  symbol: {} ({} pins)", ee.info.name, ee.pins.len());
         }
 
         if want_footprint || want_3d {
@@ -141,26 +185,41 @@ pub async fn run() -> Result<()> {
                     let step = if want_3d {api.get_step(&model.uuid).await} else {Ok(api.cached_step(&model.uuid))};
                     match step {
                         Ok(Some(step_bytes)) => {
-                            let step_bytes = match crate::convert::strip_easyeda_logos(&step_bytes) {
-                                Some((cleaned, report)) => {
-                                    eprintln!(
-                                        "  model3d-logo-strip: solids={} merged13={} merged5={} faces={}",
-                                        report.removed_solids,
-                                        report.removed_merged_13_groups,
-                                        report.removed_merged_5_groups,
-                                        report.removed_faces
-                                    );
-                                    cleaned
+                            // Strip the LCEDA/EasyEDA logo before alignment so logo
+                            // solids cannot skew the XY/Z bounds (upstream order).
+                            // Normalize first (local behaviour) so GBK STEP text
+                            // does not make the stripper bail out; attach_3d_model
+                            // re-normalizes, which is idempotent. On normalize
+                            // failure keep the original bytes: attach reports it.
+                            // LIBRARYSEARCH_KEEP_3D_LOGO=1 keeps the original model.
+                            let step_bytes = crate::convert::model3d::normalize_step(&step_bytes)
+                                .unwrap_or(step_bytes);
+                            let step_bytes = if std::env::var_os("LIBRARYSEARCH_KEEP_3D_LOGO").is_some() {
+                                step_bytes
+                            } else {
+                                match crate::convert::strip_easyeda_logos(&step_bytes) {
+                                    Some((cleaned, report)) => {
+                                        eprintln!(
+                                            "  model3d-logo-strip: solids={} merged13={} merged5={} faces={}",
+                                            report.removed_solids,
+                                            report.removed_merged_13_groups,
+                                            report.removed_merged_5_groups,
+                                            report.removed_faces
+                                        );
+                                        cleaned
+                                    }
+                                    None => step_bytes,
                                 }
-                                None => step_bytes,
                             };
-                            if crate::convert::model3d::align_xy_to_projection(&mut model, &step_bytes) {
+                            let xy_aligned = crate::convert::model3d::align_xy_to_projection(&mut model, &step_bytes);
+                            if xy_aligned {
                                 eprintln!("  model3d-alignment: XY ({:.4}, {:.4}) mm from source outline", model.translation_x_mm, model.translation_y_mm);
                             }
-                            if crate::convert::model3d::align_z_to_surface(&mut model, &step_bytes) {
-                                eprintln!("  model3d-alignment: Z ({:.4}) mm from rotated STEP minZ", model.translation_z_mm);
-                            }
-                            match attach_3d_model(&mut pcb_library, &model, step_bytes) {
+                            // attach_3d_model applies the upstream Z alignment
+                            // (align_z_to_surface) and then bakes a negative
+                            // standoff into the geometry.
+                            let _ = xy_aligned;
+                            match attach_3d_model(&mut pcb_library, &mut model, step_bytes) {
                                 Ok(()) => { ee_fp.model_3d = Some(model); model_status = "embedded"; }
                                 Err(error) => {
                                     model_status = "invalid";
@@ -179,7 +238,8 @@ pub async fn run() -> Result<()> {
             eprintln!("  model3d: {}", model_status);
             let mut component = convert_footprint(&ee_fp)?;
             if let Some(identity) = &args.footprint_id {
-                component.name = identity.clone();
+                // Identity is a pairing token for the plugin; the footprint
+                // name stays the pure source name (e.g. R0805).
                 eprintln!("  footprint-identity: {}", identity);
             }
             let footprint_name = component.name.clone();

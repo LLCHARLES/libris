@@ -18,7 +18,7 @@ fn pair_named(root:&Path,code:&str,family:&str,step:&str,name:&str)->Input{
  footprint.component_bodies.push(pcb::primitives::ComponentBody{model_embed:true,model_id:Some("same-model-id".into()),model_2d_location:CoordPoint::mils(33.0,-38.0),model_3d_rot_z:90.0,..Default::default()});
  pcb.components.push(footprint);pcb.models.push(pcb::Model3d{id:"same-model-id".into(),is_embedded:true,step_data:format!("ISO-10303-21;HEADER;ENDSEC;DATA;/*{step}*/ENDSEC;END-ISO-10303-21;"),..Default::default()});
  let s=root.join(format!("{code}.SchLib"));let p=root.join(format!("{code}.PcbLib"));std::fs::write(&s,sch.to_bytes().unwrap()).unwrap();std::fs::write(&p,pcb.to_bytes().unwrap()).unwrap();
- Input{code:Some(code.into()),symbol_name:Some("SAME_MODEL".into()),symbol_alias:Some(format!("LS_{code}_pair")),footprint_name:Some(name.into()),footprint_alias:Some(format!("LS_{code}_footprint")),symbol_path:s.to_string_lossy().into(),footprint_path:p.to_string_lossy().into(),footprint_content_hash:None}
+ Input{code:Some(code.into()),symbol_name:Some("SAME_MODEL".into()),symbol_alias:Some(format!("LS_{code}_pair")),footprint_name:Some(name.into()),footprint_alias:Some(format!("LS_{code}_footprint")),symbol_path:s.to_string_lossy().into(),footprint_path:p.to_string_lossy().into(),footprint_content_hash:None,designator:None}
 }
 fn request(entries:Vec<Input>)->Request{Request{model_namespace:"aabbccddeeff00112233445566778899".into(),entries}}
 
@@ -135,7 +135,7 @@ fn upgrading_generated_libraries_reserves_mechanical_one_in_downloads_and_projec
         std::fs::remove_dir_all(folder).unwrap();
     }
 }
-fn plain(path:&Path)->Input{Input{code:None,symbol_name:None,symbol_alias:None,footprint_name:None,footprint_alias:None,symbol_path:path.with_extension("SchLib").to_string_lossy().into(),footprint_path:path.with_extension("PcbLib").to_string_lossy().into(),footprint_content_hash:None}}
+fn plain(path:&Path)->Input{Input{code:None,symbol_name:None,symbol_alias:None,footprint_name:None,footprint_alias:None,symbol_path:path.with_extension("SchLib").to_string_lossy().into(),footprint_path:path.with_extension("PcbLib").to_string_lossy().into(),footprint_content_hash:None,designator:None}}
 #[test]fn duplicate_human_names_keep_distinct_pairs_fonts_pins_and_step_resources(){
  let f=folder();let a=pair(&f,"C1","Arial","FIRST");let b=pair(&f,"C2","Courier New","SECOND");let before=std::fs::read(&a.symbol_path).unwrap();let out=f.join("LibrarySearch");
  let summary=merge(&request(vec![a,b]),&out).unwrap();assert_eq!((summary.symbols,summary.footprints,summary.models),(2,2,2));
@@ -163,4 +163,43 @@ fn plain(path:&Path)->Input{Input{code:None,symbol_name:None,symbol_alias:None,f
 }
 #[test]fn deleting_last_cache_entry_can_publish_valid_empty_libraries(){
  let f=folder();let out=f.join("empty");let result=merge(&request(vec![]),&out).unwrap();assert_eq!((result.symbols,result.footprints,result.models),(0,0,0));assert!(sch::Library::from_bytes(std::fs::read(out.with_extension("SchLib")).unwrap()).unwrap().components.is_empty());std::fs::remove_dir_all(f).unwrap();
+}
+
+#[test]
+fn pure_source_names_merge_identical_and_disambiguate_different() {
+    // Many parts share the source footprint name C0603: identical content
+    // shares one footprint, different content gets a hash suffix instead of
+    // silently overwriting, and symbol links follow the actual name.
+    let dir = folder();
+    let mut first = pair(&dir, "C11", "Arial", "SAME STEP");
+    let mut second = pair_named(&dir, "C22", "Arial", "SAME STEP", "PRIVATE_SOURCE_NAME");
+    let mut different = pair(&dir, "C33", "Arial", "DIFFERENT STEP");
+    for (entry, model) in [(&mut first, "MODEL_A"), (&mut second, "MODEL_B"), (&mut different, "MODEL_A")] {
+        entry.symbol_alias = Some(model.into());
+        entry.footprint_alias = Some("C0603".into());
+        entry.footprint_content_hash = Some(
+            easyeda2altium::slot_repair::footprint_content_hash(Path::new(&entry.footprint_path)).unwrap(),
+        );
+    }
+    let out = dir.join("merged");
+    let summary = merge(&request(vec![first, second, different]), &out).unwrap();
+    // MODEL_A appears for two different codes: second one is disambiguated.
+    assert_eq!((summary.symbols, summary.footprints), (3, 2));
+    let names: Vec<_> = summary.names.iter().map(|n| (n.code.as_str(), n.symbol_name.as_str(), n.footprint_name.as_str())).collect();
+    assert_eq!(names[0], ("C11", "MODEL_A", "C0603"));
+    assert_eq!(names[1], ("C22", "MODEL_B", "C0603"));
+    assert_eq!(names[2].0, "C33");
+    assert_eq!(names[2].1, "MODEL_A_C33");
+    assert!(names[2].2.starts_with("C0603_") && names[2].2.len() == 18, "{}", names[2].2);
+    let schematic = sch::Library::from_bytes(std::fs::read(out.with_extension("SchLib")).unwrap()).unwrap();
+    let footprints = pcb::Library::from_bytes(std::fs::read(out.with_extension("PcbLib")).unwrap()).unwrap();
+    for symbol in &schematic.components {
+        let link = symbol.implementations[0].model_name.as_deref().unwrap();
+        assert!(footprints.component(link).is_some(), "{link}");
+    }
+    let links: Vec<_> = schematic.components.iter().map(|s| s.implementations[0].model_name.clone().unwrap()).collect();
+    assert_eq!(links[0], "C0603");
+    assert_eq!(links[1], "C0603");
+    assert_ne!(links[2], "C0603");
+    std::fs::remove_dir_all(dir).unwrap();
 }

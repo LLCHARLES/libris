@@ -1,9 +1,12 @@
 # 来源与致谢 / Sources and acknowledgements
 
-LibrarySearch 的搜索、元件获取和文件转换链路使用或参考了以下项目。下面区分直接随仓库提供的源码、格式参考，以及在线数据服务。
+Libris 源于 LibrarySearch（上游原名）。搜索、元件获取和文件转换链路使用或参考了以下项目。下面区分直接随仓库提供的源码、格式参考，以及在线数据服务。
 
 | 项目 / 服务 | 链接 | 使用或参考范围 | 基线与声明 |
 | --- | --- | --- | --- |
+| LibrarySearch（上游） | https://github.com/a1659746547/LibrarySearch | 本项目的源头：AD 面板插件框架、在线获取与转换链路、去 3D 标志与 3D 对齐、标准封装命名；本地功能在其上重做搜索/详情/预览/命名/工程库/UI | 已合并上游 v1.1.9（`4857c4c`）；MIT，版权行见 LICENSE；同步方式见 docs/UPSTREAM.md |
+| LCSC Workbench | https://github.com/ufuksimsek/lcsc-workbench | 搜索详情布局、符号/封装/3D 预览、引脚交叉探测与拖动交互的标杆与参考实现 | MIT（Copyright (c) 2026 Ufuk Şimşek）；参考与借鉴保留出处 |
+| SeEx | https://github.com/kurveno/seex | 器件元数据补全、参数串描述、3D 标志与位置处理上的思路与参考 | SeEx by kurveno；SeEx Non-Commercial Share-Alike License 1.0，见原仓库；本仓库不随附 SeEx 代码，仅致谢其思路参考 |
 | easyeda2altium | https://github.com/korbin/easyeda2altium | C 编号元件获取、EasyEDA CAD 数据解析、转换为 Altium SchLib/PcbLib 的基础；本仓库提供经过修改的完整源码 | `ad21515ef0a7dd65cf0462458dc1ba8e8f47ac6d`；MIT OR Apache-2.0 |
 | altiumrs（实际采用的 fork） | https://github.com/korbin/altiumrs | Altium 文件读写基础，用于转换输出和本地 SchLib/PcbLib/IntLib 元件扫描；本仓库提供修改版 | `2b45c1f91278680255d1f8dac067b95e0917f143`；MIT OR Apache-2.0 |
 | altiumrs（上游元数据） | https://github.com/issus/altiumrs | vendored Cargo.toml 保留此 repository 地址；实际使用的源码快照来自上面列出的 korbin fork | 保留原始许可证与元数据，不混淆 fork 和上游 |

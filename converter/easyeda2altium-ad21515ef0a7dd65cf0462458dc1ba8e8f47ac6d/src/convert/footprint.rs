@@ -34,9 +34,14 @@ pub fn convert_footprint(ee: &EeFootprint) -> crate::Result<Component> {
     let oy = ee.bbox_y;
 
     let mut comp = Component::new(ee.info.name.clone());
-    if !ee.info.description.is_empty() {
-        comp.description = Some(ee.info.description.clone());
-    }
+    // Source footprint description; the footprint name itself when the
+    // source carries no description, so a shared footprint never inherits
+    // one component's description and is never left blank.
+    comp.description = Some(if ee.info.description.trim().is_empty() {
+        ee.info.name.clone()
+    } else {
+        ee.info.description.clone()
+    });
     if !ee.info.lcsc_id.is_empty() {
         comp.additional_parameters
             .insert("LCSC Part".to_string(), ee.info.lcsc_id.clone());
@@ -102,9 +107,33 @@ pub fn convert_footprint(ee: &EeFootprint) -> crate::Result<Component> {
 
     if let Some(model) = &ee.model_3d {
         if !model.uuid.is_empty() {
-            let outline = component_bbox_outline(&comp);
-            comp.component_bodies
-                .push(make_component_body(model, outline));
+            // The source 3D outline is the container footprint AD would
+            // size around the model; the pad/track bounding box is only a
+            // fallback when the source carries no usable projection.
+            let outline = model
+                .projection_xy_mm
+                .filter(|[[min_x, min_y], [max_x, max_y]]| {
+                    [min_x, min_y, max_x, max_y].iter().all(|v| v.is_finite())
+                        && max_x > min_x
+                        && max_y > min_y
+                })
+                .map(|[[min_x, min_y], [max_x, max_y]]| {
+                    vec![
+                        CoordPoint::new(Coord::from_mm(min_x), Coord::from_mm(min_y)),
+                        CoordPoint::new(Coord::from_mm(max_x), Coord::from_mm(min_y)),
+                        CoordPoint::new(Coord::from_mm(max_x), Coord::from_mm(max_y)),
+                        CoordPoint::new(Coord::from_mm(min_x), Coord::from_mm(max_y)),
+                    ]
+                })
+                .unwrap_or_else(|| component_bbox_outline(&comp));
+            let body = make_component_body(model, outline);
+            // AD-authored footprints also carry the top elevation as the
+            // component Height; it is the fallback height when a body is
+            // absent, so keep it in step with the body prism.
+            if body.overall_height > comp.height {
+                comp.height = body.overall_height;
+            }
+            comp.component_bodies.push(body);
         }
     }
 
@@ -123,12 +152,20 @@ fn component_bbox_outline(comp: &altium::pcb::Component) -> Vec<CoordPoint> {
         if xr > max_x { max_x = xr; }
         if yr > max_y { max_y = yr; }
     };
+    // Expand by the primitive extents, not just centers: two pads on one
+    // row otherwise produce a zero-height outline AD cannot draw in 2D.
     for p in &comp.pads {
-        bump(p.location.x, p.location.y);
+        let half_x = Coord::from_raw(p.size_top.x.to_raw() / 2);
+        let half_y = Coord::from_raw(p.size_top.y.to_raw() / 2);
+        bump(p.location.x - half_x, p.location.y - half_y);
+        bump(p.location.x + half_x, p.location.y + half_y);
     }
     for t in &comp.tracks {
-        bump(t.start.x, t.start.y);
-        bump(t.end.x, t.end.y);
+        let half = Coord::from_raw(t.width.to_raw() / 2);
+        bump(t.start.x - half, t.start.y - half);
+        bump(t.start.x + half, t.start.y + half);
+        bump(t.end.x - half, t.end.y - half);
+        bump(t.end.x + half, t.end.y + half);
     }
     if min_x == i32::MAX {
         let half = Coord::from_mils(50.0);
@@ -138,6 +175,18 @@ fn component_bbox_outline(comp: &altium::pcb::Component) -> Vec<CoordPoint> {
             CoordPoint::new(half, half),
             CoordPoint::new(-half, half),
         ];
+    }
+    // A single point or straight line still needs a drawable outline.
+    let min_extent = Coord::from_mils(10.0).to_raw();
+    if max_x - min_x < min_extent {
+        let center = (min_x + max_x) / 2;
+        min_x = center - min_extent / 2;
+        max_x = center + min_extent / 2;
+    }
+    if max_y - min_y < min_extent {
+        let center = (min_y + max_y) / 2;
+        min_y = center - min_extent / 2;
+        max_y = center + min_extent / 2;
     }
     let p1 = CoordPoint::new(Coord::from_raw(min_x), Coord::from_raw(min_y));
     let p2 = CoordPoint::new(Coord::from_raw(max_x), Coord::from_raw(min_y));
@@ -398,6 +447,19 @@ fn make_component_body(ee_model: &Ee3dModel, outline: Vec<CoordPoint>) -> Compon
         Coord::from_mm(ee_model.translation_y_mm),
     );
     body.model_3d_dz = Coord::from_mm(ee_model.translation_z_mm);
+    // Container prism elevations. Without them both fields default to 0
+    // and AD draws no 2D outline for the body (see Ee3dModel). When the
+    // STEP bounds were unavailable, translation_z is still the authored
+    // underside elevation; give the prism a minimum positive thickness so
+    // the outline remains visible and selectable until AD resizes the
+    // container around the actual model.
+    let standoff_mm = ee_model.body_standoff_mm.unwrap_or(ee_model.translation_z_mm);
+    let overall_mm = ee_model
+        .body_overall_mm
+        .filter(|overall| overall.is_finite() && *overall > standoff_mm)
+        .unwrap_or(standoff_mm + 0.2);
+    body.standoff_height = Coord::from_mm(standoff_mm);
+    body.overall_height = Coord::from_mm(overall_mm);
     body.model_source = Some("Undefined".to_string());
     body.body_color_3d = 0xE0_E0_E0;
     body.body_opacity_3d = 1.0;

@@ -12,8 +12,29 @@ use crate::easyeda::types::{
     EeSymbolPolyline, EeSymbolRectangle, EeSymbolText,
 };
 
-const ALTIUM_BODY_FILL_BGR: i32 = 0x00B0_FFFF;
+pub(crate) const ALTIUM_BODY_FILL_BGR: i32 = 0x00B0_FFFF;
 const ALTIUM_BODY_BORDER_BGR: i32 = 0x0000_0080;
+/// local.56 (Sato): non-body graphics follow the AD blue
+/// convention, not the source color (the source is not blue
+/// either; AD generally draws them blue): resistor/capacitor
+/// outline blue with no fill, arrow/diode blue border and blue
+/// fill, chip body rectangle yellow fill with red/maroon border
+/// (custom BorderColor/BodyFill in appearance). Only the chip
+/// body rectangle (largest rectangle of a non-passive unit) is
+/// body-governed; every other graphic is AD blue #0000FF.
+pub(crate) const AD_GRAPHIC_BLUE_BGR: i32 = 0x00FF_0000;
+
+/// local.55 graphic-vs-body fill detection, local.56 color:
+/// a source shape explicitly filled with a saturated color or
+/// near-black is a graphic; its fill becomes AD blue, not the
+/// source color. Neutral fills (white/pale) stay body-governed
+/// where the shape itself is a body shape.
+fn graphic_fill(source: Option<i32>) -> Option<i32> {
+    let bgr = source?;
+    let (r, g, b) = (bgr & 255, (bgr >> 8) & 255, (bgr >> 16) & 255);
+    let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+    (hi - lo > 0x40 || hi < 0x40).then_some(AD_GRAPHIC_BLUE_BGR)
+}
 
 pub fn convert_symbol(
     ee: &EeSymbol,
@@ -24,17 +45,12 @@ pub fn convert_symbol(
     let origin_x = snap_to_5px_grid(ee.bbox.x);
     let origin_y = snap_to_5px_grid(ee.bbox.y);
 
-    let mut comp = Component::new(ee.info.name.clone());
+    let model = super::naming::model_name(&ee.info);
+    let mut comp = Component::new(model.clone());
 
-    let description = if !ee.info.description.is_empty() {
-        ee.info.description.clone()
-    } else if !ee.info.mpn.is_empty() && !ee.info.manufacturer.is_empty() {
-        format!("{} {}", ee.info.manufacturer, ee.info.mpn)
-    } else if !ee.info.mpn.is_empty() {
-        ee.info.mpn.clone()
-    } else {
-        String::new()
-    };
+    // Parameter string when the source carries the attributes, else the
+    // source/product description, else brand+model; never left empty.
+    let description = super::naming::symbol_description(&ee.info);
     comp.description = if description.is_empty() {
         None
     } else {
@@ -47,8 +63,9 @@ pub fn convert_symbol(
     } else {
         Some(raw_prefix.clone())
     };
-    comp.lib_reference = Some(ee.info.name.clone());
-    comp.design_item_id = Some(format!("{}-{}", ee.info.name, ee.info.lcsc_id));
+    comp.lib_reference = Some(model.clone());
+    // Pure model; the LCSC code lives in the `LCSC Part` parameter.
+    comp.design_item_id = Some(model);
 
     comp.area_color = ALTIUM_BODY_FILL_BGR;
     comp.color = ALTIUM_BODY_BORDER_BGR;
@@ -72,8 +89,17 @@ pub fn convert_symbol(
         );
     }
 
+    // local.57-59: pins keep original length and are written first;
+    // every graphic record follows (diode/MOSFET graphics cover the
+    // pin lines, no distinction by kind) and the unfilled border
+    // layer still closes the stream last (IndexInSheet highest).
     comp.add_default_labels(&raw_prefix, font_id_for_text);
-    let value = if !ee.info.value.trim().is_empty() { ee.info.value.trim() }
+    // Passives compose value/rating/package when every segment is known;
+    // chips use the model; anything uncomposable keeps the original Comment
+    // (source value, else model/name as before).
+    let composed = super::naming::passive_comment(&ee.info);
+    let value = if let Some(comment) = composed.as_deref() { comment }
+        else if !ee.info.value.trim().is_empty() { ee.info.value.trim() }
         else if matches!(raw_prefix.to_ascii_uppercase().as_str(), "R" | "C" | "L") { ee.info.name.as_str() }
         else if !ee.info.mpn.trim().is_empty() { ee.info.mpn.trim() }
         else { ee.info.name.as_str() };
@@ -82,6 +108,11 @@ pub fn convert_symbol(
         if parameter.name.eq_ignore_ascii_case("Comment") { parameter.value = value.to_owned(); }
     }
 
+    if let Some(desc) = &comp.description {
+        if !desc.trim().is_empty() {
+            comp.parameters.push(make_parameter("Description", desc, font_id_for_text));
+        }
+    }
     for (k, v) in builtin_parameters(ee).iter().chain(custom_fields.iter()) {
         comp.parameters.push(make_parameter(k, v, font_id_for_text));
     }
@@ -118,13 +149,24 @@ fn emit_unit(
         }
         comp.pins.push(converted);
     }
-    for r in &unit.rectangles {
+    // Chip body rectangle = largest rectangle of a non-passive
+    // unit; passive outlines (resistor) and chip-internal
+    // rectangles are graphics (AD blue).
+    let body_rect = if preserve_source_fill { None } else {
+        unit.rectangles.iter().enumerate()
+            .max_by(|a, b| (a.1.width * a.1.height)
+                .partial_cmp(&(b.1.width * b.1.height))
+                .unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+    };
+    for (i, r) in unit.rectangles.iter().enumerate() {
         comp.rectangles.push(convert_rectangle(
             r,
             owner_part_id,
             origin_x,
             origin_y,
             preserve_source_fill,
+            body_rect == Some(i),
         ));
     }
     for c in &unit.circles {
@@ -149,7 +191,7 @@ fn emit_unit(
         } else if let Some(paths) = path_polylines(&arc.raw_path) {
             for points in paths {
                 comp.polylines.push(convert_polyline(
-                    &EeSymbolPolyline { points, fill: false, stroke_width: arc.stroke_width }, owner_part_id, origin_x, origin_y,
+                    &EeSymbolPolyline { points, fill: false, fill_color: None, stroke_width: arc.stroke_width }, owner_part_id, origin_x, origin_y,
                 ));
             }
         } else {
@@ -297,7 +339,8 @@ fn convert_rectangle(
     owner_part_id: i32,
     ox: f64,
     oy: f64,
-    preserve_source_fill: bool,
+    _preserve_source_fill: bool,
+    is_body: bool,
 ) -> Rectangle {
     let lx_ee = ee_px_to_coord(r.pos_x - ox);
     let ty_ee = -ee_px_to_coord(r.pos_y - oy);
@@ -310,10 +353,14 @@ fn convert_rectangle(
     Rectangle {
         corner1: CoordPoint::new(lx, by),
         corner2: CoordPoint::new(rx, ty),
-        is_filled: !preserve_source_fill || r.fill,
+        is_filled: if is_body { true } else { r.fill },
         is_transparent: false,
-        color: ALTIUM_BODY_BORDER_BGR,
-        fill_color: ALTIUM_BODY_FILL_BGR,
+        color: if is_body { ALTIUM_BODY_BORDER_BGR } else { AD_GRAPHIC_BLUE_BGR },
+        fill_color: if is_body {
+            ALTIUM_BODY_FILL_BGR
+        } else {
+            graphic_fill(r.fill_color).unwrap_or(AD_GRAPHIC_BLUE_BGR)
+        },
         line_width: source_stroke_coord(r.stroke_width),
         line_style: 0,
         common: with_owner(owner_part_id),
@@ -329,9 +376,9 @@ fn convert_circle(c: &EeSymbolCircle, owner_part_id: i32, ox: f64, oy: f64) -> E
         radius_x: ee_px_to_coord(c.radius),
         radius_y: ee_px_to_coord(c.radius),
         is_filled: c.fill,
-        color: ALTIUM_BODY_BORDER_BGR,
+        color: AD_GRAPHIC_BLUE_BGR,
         line_width: source_stroke_index(c.stroke_width),
-        fill_color: ALTIUM_BODY_FILL_BGR,
+        fill_color: AD_GRAPHIC_BLUE_BGR,
         common: with_owner(owner_part_id),
         ..Default::default()
     }
@@ -346,9 +393,9 @@ fn convert_ellipse(e: &EeSymbolEllipse, owner_part_id: i32, ox: f64, oy: f64) ->
         radius_x: ee_px_to_coord(e.radius_x),
         radius_y: ee_px_to_coord(e.radius_y),
         is_filled: e.fill,
-        color: ALTIUM_BODY_BORDER_BGR,
+        color: AD_GRAPHIC_BLUE_BGR,
         line_width: source_stroke_index(e.stroke_width),
-        fill_color: ALTIUM_BODY_FILL_BGR,
+        fill_color: AD_GRAPHIC_BLUE_BGR,
         common: with_owner(owner_part_id),
         ..Default::default()
     }
@@ -362,7 +409,7 @@ fn convert_polyline(p: &EeSymbolPolyline, owner_part_id: i32, ox: f64, oy: f64) 
         .collect();
     Polyline {
         vertices,
-        color: ALTIUM_BODY_BORDER_BGR,
+        color: AD_GRAPHIC_BLUE_BGR,
         line_width: source_stroke_index(p.stroke_width),
         common: with_owner(owner_part_id),
         ..Default::default()
@@ -389,6 +436,10 @@ fn convert_polygon(
     if points.len() < 3 {
         return None;
     }
+    // Passive polygons (arrow/diode) and explicitly graphic-filled
+    // polygons are AD blue; a neutral-filled non-passive closed
+    // outline is a body shape (opamp/logic) and stays body-governed.
+    let graphic = preserve_source_fill || graphic_fill(polyline.fill_color).is_some();
     Some(Polygon {
         vertices: points
             .iter()
@@ -399,9 +450,9 @@ fn convert_polygon(
                 )
             })
             .collect(),
-        color: ALTIUM_BODY_BORDER_BGR,
+        color: if graphic { AD_GRAPHIC_BLUE_BGR } else { ALTIUM_BODY_BORDER_BGR },
         line_width: source_stroke_index(polyline.stroke_width),
-        fill_color: ALTIUM_BODY_FILL_BGR,
+        fill_color: if graphic { AD_GRAPHIC_BLUE_BGR } else { ALTIUM_BODY_FILL_BGR },
         is_filled: !preserve_source_fill || polyline.fill,
         is_transparent: false,
         common: with_owner(owner_part_id),
@@ -417,7 +468,7 @@ fn convert_arc(arc: &EeSymbolArc, owner_part_id: i32, ox: f64, oy: f64) -> Optio
         radius: ee_px_to_coord(geometry.rx),
         start_angle,
         end_angle,
-        color: ALTIUM_BODY_BORDER_BGR,
+        color: AD_GRAPHIC_BLUE_BGR,
         line_width: source_stroke_index(arc.stroke_width),
         common: with_owner(owner_part_id),
         ..Default::default()
@@ -562,12 +613,292 @@ mod tests {
             stroke_width: 1.0,
             points: vec![(380.0, 330.0), (420.0, 310.0), (380.0, 290.0), (380.0, 330.0)],
             fill: false,
+            fill_color: None,
         };
         let converted = convert_polygon(&outline, 1, 0.0, 0.0, false).unwrap();
         assert_eq!(converted.vertices.len(), 3);
         assert_eq!(converted.color, 0x80);
         assert_eq!(converted.fill_color, 0x00B0_FFFF);
         assert!(converted.is_filled);
+    }
+
+    #[test]
+    fn graphic_arrow_fill_is_ad_blue_not_source_or_body() {
+        // local.56 (Sato): arrow/diode border and fill are AD
+        // blue by convention, not the source color (source may
+        // be red/maroon) and not the body yellow.
+        let arrow = EeSymbolPolyline {
+            stroke_width: 1.0,
+            points: vec![(380.0, 330.0), (420.0, 310.0), (380.0, 290.0), (380.0, 330.0)],
+            fill: true,
+            fill_color: Some(0x00FF_0000), // #0000FF as BGR
+        };
+        let converted = convert_polygon(&arrow, 1, 0.0, 0.0, true).unwrap();
+        assert!(converted.is_filled);
+        assert_eq!(converted.color, AD_GRAPHIC_BLUE_BGR);
+        assert_eq!(converted.fill_color, AD_GRAPHIC_BLUE_BGR);
+        // Red source fill also becomes AD blue, not source red.
+        let red = EeSymbolPolyline { fill_color: Some(0x0000_00FF), ..arrow.clone() };
+        let converted = convert_polygon(&red, 1, 0.0, 0.0, true).unwrap();
+        assert_eq!(converted.color, AD_GRAPHIC_BLUE_BGR);
+        assert_eq!(converted.fill_color, AD_GRAPHIC_BLUE_BGR);
+        // Neutral source fill is body-governed, not graphic.
+        let body = EeSymbolPolyline { fill_color: Some(0x00FF_FFFF), ..arrow };
+        let converted = convert_polygon(&body, 1, 0.0, 0.0, false).unwrap();
+        assert_eq!(converted.fill_color, ALTIUM_BODY_FILL_BGR);
+    }
+
+    #[test]
+    fn border_stroke_record_is_emitted_above_pins() {
+        // local.58/60 (Sato): exactly two layers -- filled body
+        // rectangle first (pin names above the fill), pins next,
+        // one unfilled border polyline drawn last (record stream
+        // closes with it, stroke over the pin lines).
+        let mut symbol = EeSymbol::default();
+        symbol.info.name = "MT9700".to_string();
+        symbol.info.prefix = "U?".to_string();
+        symbol.bbox = crate::easyeda::types::EeBbox { x: 400.0, y: 300.0, width: 102.0, height: 40.4 };
+        symbol.rectangles.push(EeSymbolRectangle {
+            stroke_width: 1.0, pos_x: 370.0, pos_y: 280.0,
+            width: 60.0, height: 40.0, fill: false, fill_color: None,
+        });
+        symbol.pins.push(EeSymbolPin {
+            electrical: EePinElectrical::Unspecified,
+            designator: "1".to_string(), pos_x: 350.0, pos_y: 290.0,
+            rotation_deg: 180, name: "VOUTX".to_string(), pin_length: 20.0,
+            is_displayed: true, name_visible: true, number_visible: true,
+            is_inverted: false, is_clock: false,
+        });
+        let comp = convert_symbol(&symbol, &[], false);
+        let mut library = altium::sch::Library::default();
+        library.components.push(comp);
+        let bytes = library.to_bytes().unwrap();
+        let find_all = |needle: &[u8]| bytes.windows(needle.len())
+            .enumerate().filter(|(_, w)| *w == needle).map(|(i, _)| i).collect::<Vec<_>>();
+        let rects = find_all(b"RECORD=14");
+        let borders = find_all(b"RECORD=6");
+        let pin = find_all(b"VOUTX");
+        assert_eq!(rects.len(), 1, "only the fill rectangle");
+        assert_eq!(borders.len(), 1, "only the border polyline");
+        assert!(!pin.is_empty());
+        assert!(rects[0] < pin[0], "filled body before pins, pin names above fill");
+        assert!(borders[0] > pin[0], "border above pins");
+        // Border record is last: after every parameter record too.
+        let params = find_all(b"RECORD=41");
+        assert!(params.iter().all(|&at| borders[0] > at), "border drawn last");
+        // Read back: one fill rectangle, one closed unfilled border
+        // polyline tracing its perimeter, same color.
+        let parsed = altium::sch::Library::from_bytes(bytes).unwrap();
+        let rects = &parsed.components[0].rectangles;
+        assert_eq!(rects.len(), 1);
+        assert!(!rects[0].is_transparent && rects[0].is_filled);
+        let border = &parsed.components[0].polylines;
+        assert_eq!(border.len(), 1);
+        assert_eq!(border[0].vertices.len(), 5);
+        assert_eq!(border[0].vertices.first(), border[0].vertices.last());
+        assert_eq!(border[0].color, rects[0].color);
+        assert!(border[0].common.index_in_sheet > rects[0].common.index_in_sheet);
+        // Rewriting (unified-library placement) must not grow boxes:
+        // local.54-57 doubled them on every rewrite, Sato saw four.
+        for _ in 0..2 {
+            let again = altium::sch::Library::from_bytes(parsed.to_bytes().unwrap()).unwrap();
+            assert_eq!(again.components[0].rectangles.len(), 1);
+            assert_eq!(again.components[0].polylines.len(), 1);
+        }
+        // local.57: pin keeps original length into the border,
+        // connection point unchanged
+        // (rect left edge x=-300mil, connection x=-500mil).
+        let pin = &parsed.components[0].pins[0];
+        assert_eq!(pin.location, CoordPoint::mils(-300.0, 100.0));
+        assert_eq!(pin.length, Coord::from_mils(200.0));
+    }
+
+    #[test]
+    fn diode_and_mosfet_filled_first_outlines_after_pins() {
+        // local.60 (Sato): filled shapes first, then pins, then
+        // lines / unfilled outlines last -- "凡是你要填充的都先画
+        // 再画引脚最后再用线画一个边框或者用无填充的多边形".
+        // local.59 (pins first, all graphics after) let the chip
+        // body fill cover pin names. Filled body rectangle, diode
+        // triangle (polygon), filled ellipse/pie go before the
+        // pins; originally unfilled graphics (MOSFET polyline,
+        // cathode line, arc) after the pins; filled polygon/
+        // ellipse/pie also get an unfilled outline copy in the
+        // closing segment; the body border polyline still closes
+        // the stream last. Rewriting must not double the outlines.
+        use altium::sch::{Arc, Component, Ellipse, Library, Line, Pie, Pin, Polygon, Polyline, Rectangle};
+        let mut comp = Component::new("DIODE_MOS".to_string());
+        comp.pins.push(Pin {
+            name: Some("PINNAME60".to_string()),
+            designator: Some("1".to_string()),
+            location: CoordPoint::mils(-200.0, 0.0),
+            length: Coord::from_mils(200.0),
+            show_name: true,
+            show_designator: true,
+            common: with_owner(1),
+            ..Default::default()
+        });
+        comp.rectangles.push(Rectangle {
+            corner1: CoordPoint::mils(-100.0, -100.0),
+            corner2: CoordPoint::mils(100.0, 100.0),
+            is_filled: true,
+            common: with_owner(1),
+            ..Default::default()
+        });
+        comp.polygons.push(Polygon {
+            vertices: vec![CoordPoint::mils(-50.0, -50.0), CoordPoint::mils(50.0, 0.0), CoordPoint::mils(-50.0, 50.0)],
+            is_filled: true,
+            common: with_owner(1),
+            ..Default::default()
+        });
+        comp.polylines.push(Polyline {
+            vertices: vec![CoordPoint::mils(0.0, -80.0), CoordPoint::mils(0.0, 80.0)],
+            common: with_owner(1),
+            ..Default::default()
+        });
+        comp.lines.push(Line {
+            start: CoordPoint::mils(50.0, -50.0),
+            end: CoordPoint::mils(50.0, 50.0),
+            common: with_owner(1),
+            ..Default::default()
+        });
+        comp.arcs.push(Arc {
+            center: CoordPoint::mils(0.0, 0.0),
+            radius: Coord::from_mils(60.0),
+            common: with_owner(1),
+            ..Default::default()
+        });
+        comp.ellipses.push(Ellipse {
+            center: CoordPoint::mils(0.0, 0.0),
+            radius_x: Coord::from_mils(30.0),
+            radius_y: Coord::from_mils(30.0),
+            is_filled: true,
+            common: with_owner(1),
+            ..Default::default()
+        });
+        comp.pies.push(Pie {
+            center: CoordPoint::mils(0.0, 0.0),
+            radius: Coord::from_mils(40.0),
+            start_angle: 0.0,
+            end_angle: 90.0,
+            is_filled: true,
+            common: with_owner(1),
+            ..Default::default()
+        });
+        let mut library = Library::default();
+        library.components.push(comp);
+        let bytes = library.to_bytes().unwrap();
+        let find_all = |needle: &[u8]| bytes.windows(needle.len())
+            .enumerate().filter(|(_, w)| *w == needle).map(|(i, _)| i).collect::<Vec<_>>();
+        let pin = find_all(b"PINNAME60")[0];
+        // RECORD=6 twice: MOSFET polyline after pins, border last.
+        // RECORD=7/8/9 twice each: filled shape before pins,
+        // unfilled outline copy in the closing segment.
+        let polylines = find_all(b"RECORD=6");
+        assert_eq!(polylines.len(), 2, "graphic polyline plus border polyline");
+        let border = polylines[1];
+        for (label, at) in [
+            ("fill rectangle", find_all(b"RECORD=14")[0]),
+            ("filled diode polygon", find_all(b"RECORD=7")[0]),
+            ("filled ellipse", find_all(b"RECORD=8")[0]),
+            ("filled pie", find_all(b"RECORD=9")[0]),
+        ] {
+            assert!(at < pin, "{label} written before pins, pin names above fill");
+        }
+        for (label, at) in [
+            ("mosfet polyline", polylines[0]),
+            ("arc", find_all(b"RECORD=12")[0]),
+            ("cathode line", find_all(b"RECORD=13")[0]),
+            ("polygon outline copy", find_all(b"RECORD=7")[1]),
+            ("ellipse outline copy", find_all(b"RECORD=8")[1]),
+            ("pie outline copy", find_all(b"RECORD=9")[1]),
+        ] {
+            assert!(pin < at, "{label} written after pins, stroke over pin lines");
+            assert!(at < border, "{label} before border drawn last");
+        }
+        assert_eq!(find_all(b"RECORD=7").len(), 2, "one filled polygon + one outline");
+        assert_eq!(find_all(b"RECORD=8").len(), 2, "one filled ellipse + one outline");
+        assert_eq!(find_all(b"RECORD=9").len(), 2, "one filled pie + one outline");
+        // IndexInSheet follows the same order on read-back: four
+        // filled shapes take slots 0-3, the pin slot 4, unfilled
+        // graphics above it, outlines higher, border highest.
+        let mut parsed = Library::from_bytes(bytes).unwrap();
+        for round in 0..3 {
+            let c = &parsed.components[0];
+            assert_eq!(c.rectangles.len(), 1, "round {round}: one fill rectangle");
+            assert_eq!(c.polylines.len(), 2, "round {round}: polyline + border, no growth");
+            assert_eq!(c.polygons.len(), 2, "round {round}: filled + outline, no doubling");
+            assert_eq!(c.ellipses.len(), 2, "round {round}: filled + outline, no doubling");
+            assert_eq!(c.pies.len(), 2, "round {round}: filled + outline, no doubling");
+            assert_eq!(c.polygons.iter().filter(|p| p.is_filled && !p.is_transparent).count(), 1);
+            assert_eq!(c.polygons.iter().filter(|p| !p.is_filled && p.is_transparent).count(), 1);
+            let filled_index = |filled: bool, index: i32| (filled, index);
+            let rect = filled_index(c.rectangles[0].is_filled, c.rectangles[0].common.index_in_sheet);
+            assert!(rect.0 && rect.1 < 4, "fill rectangle below pin slot 4");
+            let poly_filled = c.polygons.iter().find(|p| p.is_filled).unwrap();
+            let poly_outline = c.polygons.iter().find(|p| !p.is_filled).unwrap();
+            assert!(poly_filled.common.index_in_sheet < 4, "filled polygon below pins");
+            assert!(poly_outline.common.index_in_sheet > 4, "outline copy above pins");
+            assert!(c.lines[0].common.index_in_sheet > 4, "cathode line above pins");
+            assert!(c.arcs[0].common.index_in_sheet > 4, "arc above pins");
+            let border_index = c.polylines.iter().map(|p| p.common.index_in_sheet).max().unwrap();
+            assert!(border_index > poly_outline.common.index_in_sheet, "border highest");
+            // Rewrite (unified-library placement): outline copies
+            // are recognised and collapse, counts stay put.
+            parsed = Library::from_bytes(parsed.to_bytes().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_duplicate_boxes_collapse_to_two_layers() {
+        // local.58: a symbol written by local.54-57 and rewritten by
+        // the unified library carries fill + three transparent border
+        // copies (Sato's four boxes). One rewrite collapses it to
+        // fill rectangle + border polyline; rounded bodies collapse
+        // to fill + one transparent stroke copy. Both stay stable.
+        use altium::sch::{Component, Library, Rectangle, RoundedRectangle};
+        let fill = Rectangle {
+            corner1: CoordPoint::mils(-300.0, -200.0),
+            corner2: CoordPoint::mils(300.0, 200.0),
+            is_filled: true,
+            common: with_owner(1),
+            ..Default::default()
+        };
+        let mut comp = Component::new("LEGACY".to_string());
+        comp.rectangles.push(fill.clone());
+        for _ in 0..3 {
+            let mut copy = fill.clone();
+            copy.is_transparent = true;
+            copy.is_filled = false;
+            comp.rectangles.push(copy);
+        }
+        let rounded = RoundedRectangle {
+            corner1: CoordPoint::mils(-300.0, -200.0),
+            corner2: CoordPoint::mils(300.0, 200.0),
+            corner_radius_x: Coord::from_mils(20.0),
+            corner_radius_y: Coord::from_mils(20.0),
+            is_filled: true,
+            common: with_owner(1),
+            ..Default::default()
+        };
+        let mut rounded_comp = Component::new("ROUNDED".to_string());
+        rounded_comp.rounded_rectangles.push(rounded.clone());
+        let mut copy = rounded.clone();
+        copy.is_transparent = true;
+        copy.is_filled = false;
+        rounded_comp.rounded_rectangles.push(copy.clone());
+        rounded_comp.rounded_rectangles.push(copy);
+        let mut library = Library::default();
+        library.components.push(comp);
+        library.components.push(rounded_comp);
+        for _ in 0..2 {
+            library = Library::from_bytes(library.to_bytes().unwrap()).unwrap();
+            assert_eq!(library.components[0].rectangles.len(), 1);
+            assert_eq!(library.components[0].polylines.len(), 1);
+            assert_eq!(library.components[1].rounded_rectangles.len(), 2);
+            assert_eq!(library.components[1].rounded_rectangles.iter()
+                .filter(|r| r.is_transparent && !r.is_filled).count(), 1);
+        }
     }
 
     #[test]
@@ -579,12 +910,18 @@ mod tests {
             width: 80.0,
             height: 80.0,
             fill: false,
+            fill_color: None,
         };
-        let converted = convert_rectangle(&source, 1, 0.0, 0.0, false);
+        let converted = convert_rectangle(&source, 1, 0.0, 0.0, false, true);
         assert_eq!(converted.corner1.x, ee_px_to_coord(380.0));
         assert_eq!(converted.corner2.x, ee_px_to_coord(460.0));
         assert_eq!(converted.color, 0x80);
+        assert_eq!(converted.fill_color, ALTIUM_BODY_FILL_BGR);
         assert!(converted.is_filled);
+        // Resistor outline: AD blue border, no fill.
+        let converted = convert_rectangle(&source, 1, 0.0, 0.0, true, false);
+        assert_eq!(converted.color, AD_GRAPHIC_BLUE_BGR);
+        assert!(!converted.is_filled);
     }
 }
 

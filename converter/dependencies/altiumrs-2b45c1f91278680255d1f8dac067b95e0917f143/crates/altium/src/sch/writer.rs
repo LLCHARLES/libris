@@ -11,7 +11,7 @@ use super::codec;
 use super::component::{Component, RawRecord};
 use super::document::Document;
 use super::library::Library;
-use super::primitives::Pin;
+use super::primitives::{Ellipse, Pie, Pin, Polygon, Polyline, Rectangle, RoundedRectangle};
 use crate::binary::BinaryWriter as BlockWriter;
 use crate::compound::CompoundFile;
 use crate::error::Result;
@@ -20,11 +20,12 @@ use crate::parameter::ParameterMap;
 struct BinaryWriter<W> {
     blocks: BlockWriter<W>,
     record_index: i32,
+    index_base: i32,
 }
 
 impl<W: Write + Seek> BinaryWriter<W> {
     fn new(inner: W) -> Self {
-        Self { blocks: BlockWriter::new(inner), record_index: 0 }
+        Self { blocks: BlockWriter::new(inner), record_index: 0, index_base: 0 }
     }
 }
 
@@ -246,75 +247,81 @@ fn write_component_records<W: Write + Seek>(
 ) -> Result<()> {
     // RECORD=1 (Component) goes first.
     let component_index = bw.record_index;
+    bw.index_base = component_index + 1;
     let mut params = ParameterMap::new();
     params.insert("RECORD", "1");
     codec::component_to_record_params(component, &mut params);
     emit_param_record(bw, &params)?;
 
-    // Body shapes are emitted before pins so the body renders underneath.
-    for rect in &component.rectangles {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "14");
-        codec::rectangle_to_params(rect, &mut p);
-        emit_param_record(bw, &p)?;
+    // local.58 (Sato): exactly two layers per body rectangle -- the
+    // fill rectangle and one unfilled border above it (a closed
+    // polyline for straight rectangles; a transparent stroke-only
+    // copy for rounded ones, preserving the corners).
+    // local.54-57 re-emitted a border
+    // copy of every rectangle on every write, so each unified-library
+    // rewrite doubled the boxes (Sato saw four) and the border still
+    // did not cover the pins. Border copies and duplicate boxes from
+    // earlier writes are recognised and collapsed here, making the
+    // write idempotent: fill + border, however often rewritten.
+    let layers = body_layers(component);
+    // local.60 (Sato): "凡是你要填充的都先画再画引脚最后再用线
+    // 画一个边框或者用无填充的多边形" -- filled shapes first,
+    // then pins, then lines / unfilled outlines last. local.59
+    // wrote pins first and every graphic after them, so the chip
+    // body fill covered the pin names (RT9013 screenshot). Now:
+    // 1) every filled graphic (is_filled and not transparent --
+    //    body rectangle/rounded rectangle, diode/MOSFET polygon,
+    //    filled ellipse/pie) is written before the pins, so pin
+    //    names/numbers render above the fill;
+    // 2) the binary Pin records follow (original length and
+    //    connection points unchanged);
+    // 3) originally unfilled graphics (lines, polylines, arcs,
+    //    beziers, unfilled shapes) are written after the pins so
+    //    their strokes cover the pin lines, and filled
+    //    polygon/ellipse/pie shapes additionally get an unfilled
+    //    outline copy in the closing segment (below, before the
+    //    border) for the same reason. The body border polyline
+    //    still closes the record stream last (local.58 two
+    //    layers, no extra boxes). IndexInSheet follows this
+    //    record-stream order throughout.
+    macro_rules! emit_filled {
+        ($items:expr, $record:expr, $codec:path) => {
+            for item in $items.iter().filter(|i| i.is_filled && !i.is_transparent) {
+                let mut p = ParameterMap::new();
+                p.insert("RECORD", $record);
+                $codec(item, &mut p);
+                emit_param_record(bw, &p)?;
+            }
+        };
     }
-    for bz in &component.beziers {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "5");
-        codec::bezier_to_params(bz, &mut p);
-        emit_param_record(bw, &p)?;
+    macro_rules! emit_unfilled {
+        ($items:expr, $record:expr, $codec:path) => {
+            for item in $items.iter().filter(|i| !(i.is_filled && !i.is_transparent)) {
+                let mut p = ParameterMap::new();
+                p.insert("RECORD", $record);
+                $codec(item, &mut p);
+                emit_param_record(bw, &p)?;
+            }
+        };
     }
-    for poly in &component.polygons {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "7");
-        codec::polygon_to_params(poly, &mut p);
-        emit_param_record(bw, &p)?;
+    macro_rules! emit_all {
+        ($items:expr, $record:expr, $codec:path) => {
+            for item in $items.iter() {
+                let mut p = ParameterMap::new();
+                p.insert("RECORD", $record);
+                $codec(item, &mut p);
+                emit_param_record(bw, &p)?;
+            }
+        };
     }
-    for poly in &component.polylines {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "6");
-        codec::polyline_to_params(poly, &mut p);
-        emit_param_record(bw, &p)?;
-    }
-    for e in &component.ellipses {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "8");
-        codec::ellipse_to_params(e, &mut p);
-        emit_param_record(bw, &p)?;
-    }
-    for pie in &component.pies {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "9");
-        codec::pie_to_params(pie, &mut p);
-        emit_param_record(bw, &p)?;
-    }
-    for r in &component.rounded_rectangles {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "10");
-        codec::rounded_rectangle_to_params(r, &mut p);
-        emit_param_record(bw, &p)?;
-    }
-    for ea in &component.elliptical_arcs {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "11");
-        codec::elliptical_arc_to_params(ea, &mut p);
-        emit_param_record(bw, &p)?;
-    }
-    for arc in &component.arcs {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "12");
-        codec::arc_to_params(arc, &mut p);
-        emit_param_record(bw, &p)?;
-    }
-    for line in &component.lines {
-        let mut p = ParameterMap::new();
-        p.insert("RECORD", "13");
-        codec::line_to_params(line, &mut p);
-        emit_param_record(bw, &p)?;
-    }
-
-    // Pins go out as binary records (flag 0x01); per-pin font/color overrides
-    // are carried in the sibling PinTextData stream.
+    // 1) Filled graphics first, under the pins.
+    emit_filled!(layers.base_rectangles, "14", codec::rectangle_to_params);
+    emit_filled!(layers.base_polygons, "7", codec::polygon_to_params);
+    emit_filled!(layers.base_ellipses, "8", codec::ellipse_to_params);
+    emit_filled!(layers.base_pies, "9", codec::pie_to_params);
+    emit_filled!(layers.base_rounded, "10", codec::rounded_rectangle_to_params);
+    // 2) Pins. Binary records (flag 0x01); per-pin font/color
+    // overrides are carried in the sibling PinTextData stream.
     for pin in &component.pins {
         let mut p = ParameterMap::new();
         p.insert("RECORD", "2");
@@ -326,6 +333,18 @@ fn write_component_records<W: Write + Seek>(
         })?;
         bw.record_index += 1;
     }
+    // 3) Unfilled graphics after the pins, strokes over pin lines.
+    emit_unfilled!(layers.base_rectangles, "14", codec::rectangle_to_params);
+    emit_all!(component.beziers, "5", codec::bezier_to_params);
+    emit_unfilled!(layers.base_polygons, "7", codec::polygon_to_params);
+    emit_all!(layers.other_polylines, "6", codec::polyline_to_params);
+    emit_unfilled!(layers.base_ellipses, "8", codec::ellipse_to_params);
+    emit_unfilled!(layers.base_pies, "9", codec::pie_to_params);
+    emit_unfilled!(layers.base_rounded, "10", codec::rounded_rectangle_to_params);
+    emit_all!(component.elliptical_arcs, "11", codec::elliptical_arc_to_params);
+    emit_all!(component.arcs, "12", codec::arc_to_params);
+    emit_all!(component.lines, "13", codec::line_to_params);
+
     for sym in &component.symbols {
         let mut p = ParameterMap::new();
         p.insert("RECORD", "3");
@@ -423,17 +442,284 @@ fn write_component_records<W: Write + Seek>(
         }
     }
 
-    // Replay any unrecognised raw records last.
+    // Replay any unrecognised raw records.
     for record in &component.raw_records {
         emit_raw_record(bw, record)?;
     }
+
+    // local.60 (Sato): unfilled outline copies of the filled
+    // polygon/ellipse/pie shapes, in the closing segment after
+    // the pins, so their strokes cover the pin lines while the
+    // fill itself stays under the pin names. Recognised and
+    // collapsed on rewrite (body_layers), never doubling.
+    emit_all!(layers.outline_polygons, "7", codec::polygon_to_params);
+    emit_all!(layers.outline_ellipses, "8", codec::ellipse_to_params);
+    emit_all!(layers.outline_pies, "9", codec::pie_to_params);
+    // local.58 (Sato): the border layer is drawn LAST -- its records
+    // close the component record stream, after pins, labels,
+    // parameters and implementations, so its IndexInSheet is the
+    // highest and nothing drawn later can cover it. It is unfilled
+    // (closed polylines around straight rectangles, transparent
+    // stroke-only copies of rounded ones), so pin names inside the
+    // body stay visible under it.
+    for border in &layers.border_polylines {
+        let mut p = ParameterMap::new();
+        p.insert("RECORD", "6");
+        codec::polyline_to_params(border, &mut p);
+        emit_param_record(bw, &p)?;
+    }
+    for border in &layers.border_rounded {
+        let mut p = ParameterMap::new();
+        p.insert("RECORD", "10");
+        codec::rounded_rectangle_to_params(border, &mut p);
+        emit_param_record(bw, &p)?;
+    }
     Ok(())
+}
+
+
+/// local.58/60 body split: base shapes, one unfilled
+/// border per base shape drawn last, everything else
+/// unchanged. Recognises and collapses the duplicate boxes earlier
+/// writes produced (transparent stroke-only rectangle copies, exact
+/// duplicates, repeated border polylines) so rewriting a library --
+/// unified-library placement, override adoption -- never grows the
+/// box count again.
+struct BodyLayers {
+    base_rectangles: Vec<Rectangle>,
+    base_rounded: Vec<RoundedRectangle>,
+    base_polygons: Vec<Polygon>,
+    base_ellipses: Vec<Ellipse>,
+    base_pies: Vec<Pie>,
+    outline_polygons: Vec<Polygon>,
+    outline_ellipses: Vec<Ellipse>,
+    outline_pies: Vec<Pie>,
+    border_polylines: Vec<Polyline>,
+    border_rounded: Vec<RoundedRectangle>,
+    other_polylines: Vec<Polyline>,
+}
+
+fn rect_corners(rect: &Rectangle) -> [(i32, i32); 4] {
+    let (x0, x1) = (rect.corner1.x.0.min(rect.corner2.x.0), rect.corner1.x.0.max(rect.corner2.x.0));
+    let (y0, y1) = (rect.corner1.y.0.min(rect.corner2.y.0), rect.corner1.y.0.max(rect.corner2.y.0));
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+}
+
+fn same_rect_geometry(a: &Rectangle, b: &Rectangle) -> bool {
+    a.common.owner_part_id == b.common.owner_part_id && rect_corners(a) == rect_corners(b)
+}
+
+fn same_rounded_geometry(a: &RoundedRectangle, b: &RoundedRectangle) -> bool {
+    a.common.owner_part_id == b.common.owner_part_id
+        && a.corner1 == b.corner1 && a.corner2 == b.corner2
+        && a.corner_radius_x == b.corner_radius_x
+        && a.corner_radius_y == b.corner_radius_y
+}
+
+/// A closed polyline tracing a rectangle's perimeter (any starting
+/// corner, either direction) is that rectangle's border layer.
+fn is_border_polyline(poly: &Polyline, rect: &Rectangle) -> bool {
+    if poly.common.owner_part_id != rect.common.owner_part_id
+        || poly.vertices.len() != 5
+        || poly.vertices.first() != poly.vertices.last() {
+        return false;
+    }
+    let corners = rect_corners(rect);
+    let pts: Vec<(i32, i32)> = poly.vertices[..4].iter().map(|v| (v.x.0, v.y.0)).collect();
+    (0..4).any(|start| {
+        (0..4).all(|i| pts[i] == corners[(start + i) % 4])
+            || (0..4).all(|i| pts[i] == corners[(start + 4 - i) % 4])
+    })
+}
+
+fn border_polyline(rect: &Rectangle) -> Polyline {
+    use crate::coord::CoordPoint;
+    let corners = rect_corners(rect);
+    let mut vertices: Vec<CoordPoint> = corners.iter()
+        .map(|&(x, y)| CoordPoint::new(crate::coord::Coord(x), crate::coord::Coord(y)))
+        .collect();
+    vertices.push(vertices[0]);
+    Polyline {
+        vertices,
+        line_width: super::binary::line_width_to_index(rect.line_width),
+        color: rect.color,
+        line_style: rect.line_style,
+        common: rect.common.clone(),
+        ..Default::default()
+    }
+}
+
+fn body_layers(component: &Component) -> BodyLayers {
+    // Base rectangles: drop transparent unfilled copies of another
+    // rectangle (the local.54-57 border copies, however many a
+    // rewrite chain accumulated) and exact duplicates. A lone
+    // transparent rectangle with no matching base is a real shape
+    // and stays.
+    let mut base_rectangles: Vec<Rectangle> = Vec::new();
+    for rect in &component.rectangles {
+        let is_border_copy = rect.is_transparent && !rect.is_filled
+            && component.rectangles.iter().any(|other| {
+                !(other.is_transparent && !other.is_filled)
+                    && same_rect_geometry(other, rect)
+            });
+        if is_border_copy || base_rectangles.iter().any(|kept| kept == rect) {
+            continue;
+        }
+        base_rectangles.push(rect.clone());
+    }
+    let mut base_rounded: Vec<RoundedRectangle> = Vec::new();
+    for rect in &component.rounded_rectangles {
+        let is_border_copy = rect.is_transparent && !rect.is_filled
+            && component.rounded_rectangles.iter().any(|other| {
+                !(other.is_transparent && !other.is_filled)
+                    && same_rounded_geometry(other, rect)
+            });
+        if is_border_copy || base_rounded.iter().any(|kept| kept == rect) {
+            continue;
+        }
+        base_rounded.push(rect.clone());
+    }
+    // One border per base rectangle: reuse an existing perimeter
+    // polyline when present (rewrites stay byte-stable in count),
+    // otherwise draw it from the rectangle's own color and width.
+    let mut border_polylines: Vec<Polyline> = Vec::new();
+    let mut used = vec![false; component.polylines.len()];
+    for rect in &base_rectangles {
+        let existing = component.polylines.iter().enumerate()
+            .find(|(i, poly)| !used[*i] && is_border_polyline(poly, rect));
+        match existing {
+            Some((i, poly)) => {
+                used[i] = true;
+                // Refresh color/width from the base rectangle so an
+                // appearance change recolours both layers together.
+                let mut border = poly.clone();
+                border.color = rect.color;
+                border.line_width = super::binary::line_width_to_index(rect.line_width);
+                border.line_style = rect.line_style;
+                border_polylines.push(border);
+            }
+            None => border_polylines.push(border_polyline(rect)),
+        }
+    }
+    // Leftover perimeter polylines of a base rectangle are duplicate
+    // borders from an earlier write; drop them, keep all other
+    // polylines with the other graphics after the pins.
+    let other_polylines: Vec<Polyline> = component.polylines.iter().enumerate()
+        .filter(|(i, poly)| !used[*i]
+            && !base_rectangles.iter().any(|rect| is_border_polyline(poly, rect)))
+        .map(|(_, poly)| poly.clone())
+        .collect();
+    let border_rounded: Vec<RoundedRectangle> = base_rounded.iter().map(|rect| {
+        let mut border = rect.clone();
+        border.is_transparent = true;
+        border.is_filled = false;
+        border
+    }).collect();
+    // local.60: filled polygon/ellipse/pie shapes get one
+    // unfilled outline copy in the closing segment. A transparent
+    // unfilled copy of a filled shape read back from an earlier
+    // write is that outline copy, however many a rewrite chain
+    // accumulated: drop them all and regenerate exactly one, so
+    // rewriting never doubles the outlines. A lone transparent
+    // shape with no filled twin is a real shape and stays.
+    let mut base_polygons: Vec<Polygon> = Vec::new();
+    for poly in &component.polygons {
+        let is_outline_copy = poly.is_transparent && !poly.is_filled
+            && component.polygons.iter().any(|other| {
+                other.is_filled && !other.is_transparent
+                    && other.common.owner_part_id == poly.common.owner_part_id
+                    && other.vertices == poly.vertices
+            });
+        if is_outline_copy || base_polygons.iter().any(|kept| kept == poly) {
+            continue;
+        }
+        base_polygons.push(poly.clone());
+    }
+    let outline_polygons: Vec<Polygon> = base_polygons.iter()
+        .filter(|poly| poly.is_filled && !poly.is_transparent)
+        .map(|poly| {
+            let mut outline = poly.clone();
+            outline.is_transparent = true;
+            outline.is_filled = false;
+            outline
+        }).collect();
+    let mut base_ellipses: Vec<Ellipse> = Vec::new();
+    for ellipse in &component.ellipses {
+        let is_outline_copy = ellipse.is_transparent && !ellipse.is_filled
+            && component.ellipses.iter().any(|other| {
+                other.is_filled && !other.is_transparent
+                    && other.common.owner_part_id == ellipse.common.owner_part_id
+                    && other.center == ellipse.center
+                    && other.radius_x == ellipse.radius_x
+                    && other.radius_y == ellipse.radius_y
+            });
+        if is_outline_copy || base_ellipses.iter().any(|kept| kept == ellipse) {
+            continue;
+        }
+        base_ellipses.push(ellipse.clone());
+    }
+    let outline_ellipses: Vec<Ellipse> = base_ellipses.iter()
+        .filter(|ellipse| ellipse.is_filled && !ellipse.is_transparent)
+        .map(|ellipse| {
+            let mut outline = ellipse.clone();
+            outline.is_transparent = true;
+            outline.is_filled = false;
+            outline
+        }).collect();
+    let mut base_pies: Vec<Pie> = Vec::new();
+    for pie in &component.pies {
+        let is_outline_copy = pie.is_transparent && !pie.is_filled
+            && component.pies.iter().any(|other| {
+                other.is_filled && !other.is_transparent
+                    && other.common.owner_part_id == pie.common.owner_part_id
+                    && other.center == pie.center
+                    && other.radius == pie.radius
+                    && other.start_angle == pie.start_angle
+                    && other.end_angle == pie.end_angle
+            });
+        if is_outline_copy || base_pies.iter().any(|kept| kept == pie) {
+            continue;
+        }
+        base_pies.push(pie.clone());
+    }
+    let outline_pies: Vec<Pie> = base_pies.iter()
+        .filter(|pie| pie.is_filled && !pie.is_transparent)
+        .map(|pie| {
+            let mut outline = pie.clone();
+            outline.is_transparent = true;
+            outline.is_filled = false;
+            outline
+        }).collect();
+    BodyLayers {
+        base_rectangles, base_rounded, base_polygons, base_ellipses,
+        base_pies, outline_polygons, outline_ellipses, outline_pies,
+        border_polylines, border_rounded, other_polylines,
+    }
 }
 
 fn emit_param_record<W: Write + Seek>(
     bw: &mut BinaryWriter<W>,
     params: &ParameterMap,
 ) -> Result<()> {
+    // local.57-60: IndexInSheet is the draw order and follows record
+    // stream order; filled graphics are written before the pins
+    // (lower index, pin names above the fill), binary pins occupy
+    // a slot each (record_index advances for them too), unfilled
+    // graphics and outline copies after the pins render above the
+    // pin lines, and the border layer closing the stream renders
+    // highest.
+    // Always re-stamp: an index read back from
+    // an earlier write is stale once boxes are collapsed or pins
+    // are added, and must not outrank the border.
+    let mut owned;
+    let params = match params.get("RECORD") {
+        Some(r) if matches!(r, "3"|"4"|"5"|"6"|"7"|"8"|"9"|"10"|"11"|"12"|"13"|"14"|"17"|"25"|"27") => {
+            owned = params.clone();
+            owned.insert("INDEXINSHEET", (bw.record_index - bw.index_base).to_string());
+            &owned
+        }
+        _ => params,
+    };
     bw.write_block_with_flags(0, |w| {
         let mut bytes = Vec::<u8>::new();
         crate::parameter::write_block_bytes(&mut bytes, params, '|');

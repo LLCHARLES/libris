@@ -20,7 +20,7 @@ foreach($entry in $data.Targets){
 $run=Join-Path $root ('.artifacts/matrix-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[Guid]::NewGuid().ToString('N').Substring(0,6))
 New-Item -ItemType Directory -Force -Path $run|Out-Null
 foreach($name in @('src','licenses','online','docs','host-source')){if(Test-Path -LiteralPath (Join-Path $project $name)){Copy-Item -LiteralPath (Join-Path $project $name) -Destination $run -Recurse}}
-foreach($name in @('Build.Shared.ps1','Build.Host.ps1','Build.Modern.ps1','Installer.Common.ps1','Release.psd1','LibrarySearch.ins.template','Install.ps1','Install.cmd','Uninstall.ps1','Uninstall.cmd','README.md','THIRD-PARTY-NOTICES.md')){Copy-Item -LiteralPath (Join-Path $project $name) -Destination $run}
+foreach($name in @('Build.Shared.ps1','Build.Host.ps1','Build.Modern.ps1','Installer.Common.ps1','Release.psd1','Libris.ins.template','Install.ps1','Install.cmd','Uninstall.ps1','Uninstall.cmd','README.md','THIRD-PARTY-NOTICES.md')){Copy-Item -LiteralPath (Join-Path $project $name) -Destination $run}
 & (Join-Path $run 'Build.Shared.ps1')
 foreach($runtime in @($targets.ManagedRuntime|Sort-Object -Unique|Where-Object {$_ -ne 'netfx48'})){& (Join-Path $run 'Build.Shared.ps1') -ManagedRuntime $runtime}
 foreach($target in $targets){& (Join-Path $run 'Build.Host.ps1') -AltiumSystem $target.System -SkipShared -AllowSdkSnapshot}
